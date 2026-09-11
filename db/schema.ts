@@ -324,6 +324,8 @@ export const serviceOrders = sqliteTable(
     approvedAt: integer('approved_at', { mode: 'timestamp_ms' }),
     idempotencyKey: text('idempotency_key'),
     idempotencyFingerprint: text('idempotency_fingerprint'),
+    sourceVoiceDraftId: text('source_voice_draft_id'),
+    sourceVoiceDraftVersion: integer('source_voice_draft_version'),
     ...ts,
   },
   (t) => [
@@ -333,6 +335,62 @@ export const serviceOrders = sqliteTable(
       t.approvedServiceDate,
     ),
     uniqueIndex('idx_service_orders_idem').on(t.shopId, t.idempotencyKey),
+    uniqueIndex('idx_service_orders_voice_draft').on(t.sourceVoiceDraftId),
+  ],
+);
+
+export const voiceWorkOrderDrafts = sqliteTable(
+  'voice_work_order_drafts',
+  {
+    id: text('id').primaryKey(),
+    organizationId: text('organization_id')
+      .notNull()
+      .references(() => organizations.id),
+    shopId: text('shop_id')
+      .notNull()
+      .references(() => shops.id),
+    vehicleId: text('vehicle_id')
+      .notNull()
+      .references(() => vehicles.id),
+    customerId: text('customer_id').references(() => customers.id),
+    createdBy: text('created_by')
+      .notNull()
+      .references(() => users.id),
+    status: text('status', {
+      enum: ['review', 'consumed', 'expired', 'discarded'],
+    })
+      .notNull()
+      .default('review'),
+    draftVersion: integer('draft_version').notNull().default(1),
+    schemaVersion: text('schema_version').notNull(),
+    draftJson: text('draft_json').notNull(),
+    uncertainFieldsJson: text('uncertain_fields_json').notNull(),
+    maskedTranscript: text('masked_transcript'),
+    sttProvider: text('stt_provider').notNull(),
+    sttModel: text('stt_model').notNull(),
+    extractorProvider: text('extractor_provider').notNull(),
+    extractorModel: text('extractor_model').notNull(),
+    promptVersion: text('prompt_version').notNull(),
+    audioSha256: text('audio_sha256').notNull(),
+    expiresAt: integer('expires_at', { mode: 'timestamp_ms' }).notNull(),
+    consumedAt: integer('consumed_at', { mode: 'timestamp_ms' }),
+    consumedOrderId: text('consumed_order_id').references(() => serviceOrders.id),
+    ...ts,
+  },
+  (t) => [
+    index('idx_voice_drafts_owner_status').on(
+      t.organizationId,
+      t.shopId,
+      t.createdBy,
+      t.status,
+      t.expiresAt,
+    ),
+    index('idx_voice_drafts_vehicle').on(
+      t.organizationId,
+      t.shopId,
+      t.vehicleId,
+      t.createdAt,
+    ),
   ],
 );
 export const serviceItems = sqliteTable('service_items', {

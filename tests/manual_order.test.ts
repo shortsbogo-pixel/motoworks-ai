@@ -45,6 +45,7 @@ beforeAll(async () => {
     '../drizzle/0002_steep_misty_knight.sql',
     '../drizzle/0003_add_idempotency_key.sql',
     '../drizzle/0004_add_idempotency_fingerprint.sql',
+    '../drizzle/0005_add_voice_work_order_drafts.sql',
   ];
 
   for (const file of migrationFiles) {
