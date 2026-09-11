@@ -232,7 +232,7 @@ export function ManualOrderModal({
     }
   };
 
-  // 조회 결과 분기 처리 (규격: exact 일치 시 자동 진행, candidates 노출 시 후보 카드 표시)
+  // 조회 결과 분기 처리: OCR exact 여부와 관계없이 사용자가 후보를 직접 확정한다.
   const handleLookupSuccess = (data: {
     plateText?: string;
     extractedPlate?: string;
@@ -282,17 +282,17 @@ export function ManualOrderModal({
     const exactMatch = data.exact || (data.status === 'single_match' ? data.candidate : null);
     const candidateList = data.candidates || (data.candidate ? [data.candidate] : []);
 
-    if (exactMatch) {
-      // 1. 완전 일치 차량 존재: 자동 선택 후 Step 2로 즉시 이동
-      setSelectedVehicle(exactMatch);
+    if (exactMatch || candidateList.length > 0) {
+      // exact/single match도 자동 선택하지 않고 후보 카드에서 직접 확인한다.
+      const explicitCandidates = exactMatch
+        ? [exactMatch, ...candidateList.filter((item) => item.vehicleId !== exactMatch.vehicleId)]
+        : candidateList;
+      setSelectedVehicle(null);
       setIsNewVehicle(false);
-      setStep('entry');
-    } else if (candidateList.length > 0) {
-      // 2. 4자리 일치 후보 차량 존재: 후보 카드 목록 노출
-      setCandidates(candidateList);
+      setCandidates(explicitCandidates);
       setStep('candidates');
     } else {
-      // 3. 일치 차량 없음: 신규 등록 분기로 안내
+      // 일치 차량 없음: 신규 등록 분기로 안내
       setSelectedVehicle(null);
       setIsNewVehicle(true);
       setStep('entry');

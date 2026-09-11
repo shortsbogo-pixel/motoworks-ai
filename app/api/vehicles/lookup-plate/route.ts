@@ -151,13 +151,12 @@ export async function POST(request: Request) {
         'none',
         {
           match_type: 'none',
-          rawInput: extractedPlate,
           reason: isLocationBlocked
             ? 'gemini_location_blocked'
             : ocrSucceeded
               ? 'no_digits'
               : 'ocr_failed',
-          ocrErrorMessage: ocrErrorMessage || undefined,
+          upstreamError: ocrErrorMessage ? 'present' : 'none',
         },
         request,
       );
@@ -272,8 +271,7 @@ export async function POST(request: Request) {
         'none',
         {
           match_type: 'none',
-          extractedPlate,
-          plateDigits: digits,
+          inputDigitsLength: digits.length,
           consecutiveNoMatch,
         },
         request,
@@ -399,8 +397,7 @@ export async function POST(request: Request) {
       {
         match_type: matchType,
         candidateCount: candidates.length,
-        extractedPlate,
-        plateDigits: digits,
+        inputDigitsLength: digits.length,
       },
       request,
     );
@@ -438,4 +435,3 @@ export async function POST(request: Request) {
     return errorResponse(error);
   }
 }
-

@@ -940,16 +940,18 @@ export async function logSecurityAudit(
   entityId: string,
   details: unknown,
   request: Request,
+  shopId: string | null = null,
 ) {
   try {
     await runtime.DB.prepare(
       `INSERT INTO audit_logs
          (id, organization_id, shop_id, actor_user_id, action, entity_type, entity_id, after_json, user_agent, created_at)
-       VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
     )
       .bind(
         `audit:${crypto.randomUUID()}`,
         ORGANIZATION_ID,
+        shopId,
         actorUserId,
         action,
         entityType,
@@ -963,4 +965,3 @@ export async function logSecurityAudit(
     console.error('Security audit log failed:', err);
   }
 }
-

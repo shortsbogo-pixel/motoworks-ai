@@ -323,6 +323,7 @@ export const serviceOrders = sqliteTable(
     approvedBy: text('approved_by').references(() => users.id),
     approvedAt: integer('approved_at', { mode: 'timestamp_ms' }),
     idempotencyKey: text('idempotency_key'),
+    idempotencyFingerprint: text('idempotency_fingerprint'),
     ...ts,
   },
   (t) => [

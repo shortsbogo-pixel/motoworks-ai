@@ -44,6 +44,7 @@ beforeAll(async () => {
     '../drizzle/0001_add_plate_digits_hash.sql',
     '../drizzle/0002_steep_misty_knight.sql',
     '../drizzle/0003_add_idempotency_key.sql',
+    '../drizzle/0004_add_idempotency_fingerprint.sql',
   ];
 
   for (const file of migrationFiles) {
@@ -156,6 +157,40 @@ describe('수기 현장 접수 (Manual Order Intake) 핵심 4대 안전장치 �
       const data3 = (await res3.json()) as any;
       expect(data3.orderId).toBe(data1.orderId);
       expect(data3.duplicate).toBe(true);
+    });
+
+    it('동일한 idempotencyKey를 다른 payload에 재사용하면 409로 거절한다', async () => {
+      const { POST: postOrder } = await import('../app/api/orders/route');
+      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+      const sharedKey = `idem-conflict-${crypto.randomUUID()}`;
+      const basePayload = {
+        idempotencyKey: sharedKey,
+        shopId: 'yongjeon',
+        plateText: `대전 동구 가 ${String(Date.now()).slice(-4)}`,
+        customerName: '멱등검증고객',
+        items: [{ name: '엔진오일', quantity: 1, unitPrice: 30000, amount: 30000 }],
+        paymentAmount: 30000,
+      };
+
+      const first = await postOrder(new Request('http://localhost:5173/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify(basePayload),
+      }));
+      expect(first.status).toBe(200);
+
+      const conflict = await postOrder(new Request('http://localhost:5173/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          ...basePayload,
+          items: [{ name: '타이어 교환', quantity: 1, unitPrice: 90000, amount: 90000 }],
+          paymentAmount: 90000,
+        }),
+      }));
+      expect(conflict.status).toBe(409);
+      const conflictBody = (await conflict.json()) as { error?: string };
+      expect(conflictBody.error).toContain('다른 요청 내용');
     });
   });
 
@@ -309,6 +344,41 @@ describe('수기 현장 접수 (Manual Order Intake) 핵심 4대 안전장치 �
       // 용전 정비사의 candidates에는 자양 차량(jayangVehId)이 절대로 포함되면 안 됨
       const leakedJayang = data.candidates?.find((c: any) => c.vehicleId === jayangVehId);
       expect(leakedJayang).toBeUndefined();
+    });
+
+    it('타 지점의 existing vehicleId/customerId를 주문에 연결할 수 없다', async () => {
+      const { POST: postOrder } = await import('../app/api/orders/route');
+      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+      const now = Date.now();
+      const customerId = `cust:jayang:${crypto.randomUUID()}`;
+      const vehicleId = `veh:jayang:${crypto.randomUUID()}`;
+      await d1.prepare(
+        `INSERT INTO customers (id, organization_id, shop_id, name, status, created_at, updated_at)
+         VALUES (?1, ?2, 'jayang', '타지점고객', 'active', ?3, ?3)`,
+      ).bind(customerId, ORGANIZATION_ID, now).run();
+      await d1.prepare(
+        `INSERT INTO vehicles (id, organization_id, shop_id, customer_id, model, certainty, created_at, updated_at)
+         VALUES (?1, ?2, 'jayang', ?3, '타지점차량', 'confirmed', ?4, ?4)`,
+      ).bind(vehicleId, ORGANIZATION_ID, customerId, now).run();
+
+      const response = await postOrder(new Request('http://localhost:5173/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          idempotencyKey: `cross-shop-${crypto.randomUUID()}`,
+          shopId: 'yongjeon',
+          vehicleId,
+          customerId,
+          items: [{ name: '점검', quantity: 1, unitPrice: 10000, amount: 10000 }],
+          paymentAmount: 10000,
+        }),
+      }));
+
+      expect(response.status).toBe(404);
+      const count = await d1.prepare(
+        'SELECT COUNT(*) AS cnt FROM service_orders WHERE vehicle_id = ?1',
+      ).bind(vehicleId).first<{ cnt: number }>();
+      expect(count?.cnt).toBe(0);
     });
 
     it('AI 번호판 판독 시 Cloudflare 엣지 리전 제한(400) 발생 시 500 에러 대신 200 no_match 및 isLocationBlocked=true로 우아하게 대응한다', async () => {

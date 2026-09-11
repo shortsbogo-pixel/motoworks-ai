@@ -3,6 +3,7 @@ import {
   decryptValue,
   encryptValue,
   errorResponse,
+  assertServerEnvironment,
   extractPlateDigits,
   getAllowedShops,
   hasPermission,
@@ -19,6 +20,30 @@ import {
 } from '@/lib/server/motoworks';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_MONEY_AMOUNT = 100_000_000;
+const MAX_ITEM_QUANTITY = 999;
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(value),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+function requireMoney(value: unknown, field: string): number {
+  const amount = Number(value);
+  if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_MONEY_AMOUNT) {
+    throw new HttpError(
+      400,
+      `${field}은(는) 0~${MAX_MONEY_AMOUNT} 범위의 정수여야 합니다.`,
+    );
+  }
+  return amount;
+}
 
 export async function GET(request: Request) {
   const runtime = env as unknown as MotoworksEnv;
@@ -171,6 +196,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const runtime = env as unknown as MotoworksEnv;
   try {
+    assertServerEnvironment(runtime);
     const body = (await request.json()) as {
       idempotencyKey?: string;
       shopId?: string;
@@ -233,12 +259,28 @@ export async function POST(request: Request) {
       throw new HttpError(400, '최소 1개 이상의 정비 항목(items)이 필요합니다.');
     }
 
-    const items = rawItems.map((item) => ({
-      name: (item.name || '정비 항목').trim(),
-      quantity: Number(item.quantity) || 1,
-      unitPrice: Number(item.unitPrice) || Number(item.amount) || 0,
-      amount: Number(item.amount) || 0,
-    }));
+    const items = rawItems.map((item, index) => {
+      const name = (item.name || '').trim();
+      if (!name || name.length > 200) {
+        throw new HttpError(400, `items[${index}].name은 1~200자여야 합니다.`);
+      }
+      const quantity = item.quantity === undefined ? 1 : Number(item.quantity);
+      if (!Number.isFinite(quantity) || quantity <= 0 || quantity > MAX_ITEM_QUANTITY) {
+        throw new HttpError(400, `items[${index}].quantity가 유효하지 않습니다.`);
+      }
+      const amount = requireMoney(item.amount, `items[${index}].amount`);
+      const unitPrice = requireMoney(
+        item.unitPrice === undefined ? amount / quantity : item.unitPrice,
+        `items[${index}].unitPrice`,
+      );
+      if (amount !== Math.round(quantity * unitPrice)) {
+        throw new HttpError(
+          400,
+          `items[${index}].amount는 quantity × unitPrice와 일치해야 합니다.`,
+        );
+      }
+      return { name, quantity, unitPrice, amount };
+    });
 
     const totalAmount = items.reduce((sum, it) => sum + it.amount, 0);
 
@@ -255,19 +297,77 @@ export async function POST(request: Request) {
       process.env.DATA_ENCRYPTION_KEY ||
       (process.env.NODE_ENV === 'test'
         ? 'motoworks-test-encryption-key-32chars!'
-        : 'motoworks-dev-local-encryption-key-32chars!');
+        : null);
+    if (!encryptionKey) {
+      throw new HttpError(503, '서버 개인정보 암호화 설정이 누락되었습니다.');
+    }
 
-    // 4. 읽기(SELECT) 선행 완료
+    // 4. 기존 엔터티는 조직뿐 아니라 요청 지점 및 차량-고객 관계까지 검증한다.
     let customerId = body.customerId?.trim() || null;
     let shouldInsertCustomer = false;
     let customerNameEncrypted: string | null = null;
     let phoneEncrypted: string | null = null;
 
+    let vehicleId = body.vehicleId?.trim() || null;
+    let shouldInsertVehicle = false;
+    let plateEncrypted: string | null = null;
+    let plateHash: string | null = null;
+    let plateDigitsHash: string | null = null;
+    const vehicleModel = body.vehicleModel?.trim() || '차종 미확인';
+
+    if (vehicleId) {
+      const existingVehicle = await runtime.DB.prepare(
+        `SELECT id, customer_id FROM vehicles
+          WHERE id = ?1 AND organization_id = ?2 AND shop_id = ?3`,
+      )
+        .bind(vehicleId, ORGANIZATION_ID, shopId)
+        .first<{ id: string; customer_id: string | null }>();
+      if (!existingVehicle) {
+        throw new HttpError(404, '지정된 차량을 찾을 수 없습니다.');
+      }
+      if (customerId && existingVehicle.customer_id !== customerId) {
+        throw new HttpError(409, '차량과 고객의 연결 정보가 일치하지 않습니다.');
+      }
+      customerId = existingVehicle.customer_id;
+    } else {
+      const rawPlate = body.plateText?.trim() || '';
+      if (!rawPlate) {
+        throw new HttpError(400, '새 차량 등록 시 차량 번호판(plateText)은 필수입니다.');
+      }
+
+      plateHash = await hashPii(rawPlate);
+
+      // 이미 같은 번호판의 차량이 해당 지점에 있는지 확인
+      const existingByHash = await runtime.DB.prepare(
+        `SELECT id, customer_id FROM vehicles
+          WHERE organization_id = ?1 AND shop_id = ?2 AND plate_hash = ?3 LIMIT 1`,
+      )
+        .bind(ORGANIZATION_ID, shopId, plateHash)
+        .first<{ id: string; customer_id: string | null }>();
+
+      if (existingByHash) {
+        vehicleId = existingByHash.id;
+        if (customerId && existingByHash.customer_id !== customerId) {
+          throw new HttpError(409, '차량과 고객의 연결 정보가 일치하지 않습니다.');
+        }
+        customerId = existingByHash.customer_id;
+      } else {
+        vehicleId = `veh:${crypto.randomUUID()}`;
+        shouldInsertVehicle = true;
+        plateEncrypted = await encryptValue(rawPlate, encryptionKey);
+        const digits = extractPlateDigits(rawPlate);
+        const secret = runtime.PLATE_HASH_SECRET || process.env.PLATE_HASH_SECRET;
+        plateDigitsHash =
+          digits && secret ? await hashPlateDigits(digits, secret) : null;
+      }
+    }
+
     if (customerId) {
       const existingCustomer = await runtime.DB.prepare(
-        `SELECT id FROM customers WHERE id = ?1 AND organization_id = ?2`,
+        `SELECT id FROM customers
+          WHERE id = ?1 AND organization_id = ?2 AND shop_id = ?3 AND status = 'active'`,
       )
-        .bind(customerId, ORGANIZATION_ID)
+        .bind(customerId, ORGANIZATION_ID, shopId)
         .first<{ id: string }>();
       if (!existingCustomer) {
         throw new HttpError(404, '지정된 고객을 찾을 수 없습니다.');
@@ -282,54 +382,41 @@ export async function POST(request: Request) {
       }
     }
 
-    let vehicleId = body.vehicleId?.trim() || null;
-    let shouldInsertVehicle = false;
-    let plateEncrypted: string | null = null;
-    let plateHash: string | null = null;
-    let plateDigitsHash: string | null = null;
-    const vehicleModel = body.vehicleModel?.trim() || '차종 미확인';
-
-    if (vehicleId) {
-      const existingVehicle = await runtime.DB.prepare(
-        `SELECT id FROM vehicles WHERE id = ?1 AND organization_id = ?2`,
-      )
-        .bind(vehicleId, ORGANIZATION_ID)
-        .first<{ id: string }>();
-      if (!existingVehicle) {
-        throw new HttpError(404, '지정된 차량을 찾을 수 없습니다.');
-      }
-    } else {
-      const rawPlate = body.plateText?.trim() || '';
-      if (!rawPlate) {
-        throw new HttpError(400, '새 차량 등록 시 차량 번호판(plateText)은 필수입니다.');
-      }
-
-      plateHash = await hashPii(rawPlate);
-
-      // 이미 같은 번호판의 차량이 해당 지점에 있는지 확인
-      const existingByHash = await runtime.DB.prepare(
-        `SELECT id FROM vehicles WHERE organization_id = ?1 AND shop_id = ?2 AND plate_hash = ?3 LIMIT 1`,
-      )
-        .bind(ORGANIZATION_ID, shopId, plateHash)
-        .first<{ id: string }>();
-
-      if (existingByHash) {
-        vehicleId = existingByHash.id;
-      } else {
-        vehicleId = `veh:${crypto.randomUUID()}`;
-        shouldInsertVehicle = true;
-        plateEncrypted = await encryptValue(rawPlate, encryptionKey);
-        const digits = extractPlateDigits(rawPlate);
-        const secret =
-          runtime.PLATE_HASH_SECRET ||
-          process.env.PLATE_HASH_SECRET ||
-          (process.env.NODE_ENV === 'test'
-            ? 'motoworks-test-plate-secret-at-least-32chars!'
-            : 'motoworks-plate-keyed-hash-secret-2026-secure-32chars');
-        plateDigitsHash =
-          digits && secret ? await hashPlateDigits(digits, secret) : null;
-      }
+    const paymentMethod = body.paymentMethod || 'card';
+    const paymentAmount = requireMoney(
+      body.paymentAmount === undefined ? totalAmount : body.paymentAmount,
+      'paymentAmount',
+    );
+    if (paymentAmount > totalAmount) {
+      throw new HttpError(400, 'paymentAmount는 주문 합계를 초과할 수 없습니다.');
     }
+
+    const idempotencyFingerprint = await sha256Hex(
+      JSON.stringify({
+        shopId,
+        serviceDate,
+        serviceType,
+        vehicleRef: body.vehicleId?.trim()
+          ? { vehicleId: body.vehicleId.trim() }
+          : {
+              plateText: body.plateText?.trim() || '',
+              vehicleModel: body.vehicleModel?.trim() || '차종 미확인',
+            },
+        customerRef: body.customerId?.trim()
+          ? { customerId: body.customerId.trim() }
+          : body.vehicleId?.trim()
+            ? { fromVehicle: true }
+            : {
+                customerName: body.customerName?.trim() || '현장 수기접수 고객',
+                phone: body.phone?.trim() || '',
+              },
+        items,
+        paymentMethod,
+        paymentAmount,
+        paymentNote: body.paymentNote?.trim() || null,
+        requestImmediateApproval: isApproved,
+      }),
+    );
 
     // 5. PK 사전 생성
     const orderId = `order:${crypto.randomUUID()}`;
@@ -373,8 +460,8 @@ export async function POST(request: Request) {
     batchQueries.push(
       runtime.DB.prepare(
         `INSERT INTO service_orders
-           (id, organization_id, shop_id, customer_id, vehicle_id, approved_service_date, shop_certainty, service_type, status, total_amount, approved_by, approved_at, idempotency_key, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'confirmed', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)`,
+           (id, organization_id, shop_id, customer_id, vehicle_id, approved_service_date, shop_certainty, service_type, status, total_amount, approved_by, approved_at, idempotency_key, idempotency_fingerprint, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'confirmed', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)`,
       ).bind(
         orderId,
         ORGANIZATION_ID,
@@ -388,6 +475,7 @@ export async function POST(request: Request) {
         approvedBy,
         approvedAt,
         idempotencyKey,
+        idempotencyFingerprint,
         now,
       ),
     );
@@ -413,8 +501,6 @@ export async function POST(request: Request) {
       );
     }
 
-    const paymentMethod = body.paymentMethod || 'card';
-    const paymentAmount = Number(body.paymentAmount) || totalAmount;
     batchQueries.push(
       runtime.DB.prepare(
         `INSERT INTO payments
@@ -466,7 +552,7 @@ export async function POST(request: Request) {
       if (errMsg.includes('UNIQUE') && errMsg.includes('idempotency_key')) {
         // UNIQUE 제약 위반 발생 시, 해당 키로 기존 주문 조회하여 200 반환
         const existing = await runtime.DB.prepare(
-          `SELECT id, status, total_amount, created_at
+          `SELECT id, status, total_amount, created_at, idempotency_fingerprint
              FROM service_orders
             WHERE shop_id = ?1 AND idempotency_key = ?2`,
         )
@@ -476,9 +562,19 @@ export async function POST(request: Request) {
             status: string;
             total_amount: number;
             created_at: number;
+            idempotency_fingerprint: string | null;
           }>();
 
         if (existing) {
+          if (
+            existing.idempotency_fingerprint &&
+            existing.idempotency_fingerprint !== idempotencyFingerprint
+          ) {
+            throw new HttpError(
+              409,
+              '동일한 idempotencyKey가 다른 요청 내용에 사용되었습니다.',
+            );
+          }
           return Response.json(
             {
               ok: true,
@@ -510,4 +606,3 @@ export async function POST(request: Request) {
     return errorResponse(error);
   }
 }
-
