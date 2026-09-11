@@ -6,6 +6,13 @@ export const VOICE_STT_DEFAULTS = {
   timeoutMs: 25_000,
 } as const;
 
+export const VOICE_EXTRACTOR_DEFAULTS = {
+  provider: 'gemini',
+  model: 'gemini-3.6-flash',
+  timeoutMs: 25_000,
+  maxTranscriptChars: 6_000,
+} as const;
+
 export type VoiceSttConfig = {
   provider: 'openai';
   model: string;
@@ -20,6 +27,20 @@ type VoiceSttEnv = {
   VOICE_STT_MAX_DURATION_SECONDS?: string;
   VOICE_STT_MAX_FILE_SIZE_BYTES?: string;
   VOICE_STT_TIMEOUT_MS?: string;
+};
+
+export type VoiceExtractorConfig = {
+  provider: 'gemini';
+  model: string;
+  timeoutMs: number;
+  maxTranscriptChars: number;
+};
+
+type VoiceExtractorEnv = {
+  VOICE_EXTRACTOR_PROVIDER?: string;
+  VOICE_EXTRACTOR_MODEL?: string;
+  VOICE_EXTRACTOR_TIMEOUT_MS?: string;
+  VOICE_EXTRACTOR_MAX_TRANSCRIPT_CHARS?: string;
 };
 
 function integer(
@@ -66,6 +87,41 @@ export function getVoiceSttConfig(env: VoiceSttEnv): VoiceSttConfig {
       VOICE_STT_DEFAULTS.timeoutMs,
       1_000,
       60_000,
+    ),
+  };
+}
+
+export function getVoiceExtractorConfig(
+  env: VoiceExtractorEnv,
+): VoiceExtractorConfig {
+  const provider = (
+    env.VOICE_EXTRACTOR_PROVIDER || VOICE_EXTRACTOR_DEFAULTS.provider
+  )
+    .trim()
+    .toLowerCase();
+  if (provider !== 'gemini')
+    throw new Error('지원하지 않는 음성 초안 추출 공급자입니다.');
+
+  const model = (
+    env.VOICE_EXTRACTOR_MODEL || VOICE_EXTRACTOR_DEFAULTS.model
+  ).trim();
+  if (!model || model.length > 100)
+    throw new Error('음성 초안 추출 모델 설정이 올바르지 않습니다.');
+
+  return {
+    provider,
+    model,
+    timeoutMs: integer(
+      env.VOICE_EXTRACTOR_TIMEOUT_MS,
+      VOICE_EXTRACTOR_DEFAULTS.timeoutMs,
+      1_000,
+      60_000,
+    ),
+    maxTranscriptChars: integer(
+      env.VOICE_EXTRACTOR_MAX_TRANSCRIPT_CHARS,
+      VOICE_EXTRACTOR_DEFAULTS.maxTranscriptChars,
+      100,
+      20_000,
     ),
   };
 }

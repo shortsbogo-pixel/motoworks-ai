@@ -17,6 +17,10 @@ export type MotoworksEnv = {
   VOICE_STT_MAX_DURATION_SECONDS?: string;
   VOICE_STT_MAX_FILE_SIZE_BYTES?: string;
   VOICE_STT_TIMEOUT_MS?: string;
+  VOICE_EXTRACTOR_PROVIDER?: string;
+  VOICE_EXTRACTOR_MODEL?: string;
+  VOICE_EXTRACTOR_TIMEOUT_MS?: string;
+  VOICE_EXTRACTOR_MAX_TRANSCRIPT_CHARS?: string;
 };
 
 export type Permission =
