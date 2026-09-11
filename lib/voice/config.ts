@@ -1,0 +1,71 @@
+export const VOICE_STT_DEFAULTS = {
+  provider: 'openai',
+  model: 'gpt-4o-mini-transcribe',
+  maxDurationSeconds: 60,
+  maxFileSizeBytes: 8 * 1024 * 1024,
+  timeoutMs: 25_000,
+} as const;
+
+export type VoiceSttConfig = {
+  provider: 'openai';
+  model: string;
+  maxDurationSeconds: number;
+  maxFileSizeBytes: number;
+  timeoutMs: number;
+};
+
+type VoiceSttEnv = {
+  VOICE_STT_PROVIDER?: string;
+  VOICE_STT_MODEL?: string;
+  VOICE_STT_MAX_DURATION_SECONDS?: string;
+  VOICE_STT_MAX_FILE_SIZE_BYTES?: string;
+  VOICE_STT_TIMEOUT_MS?: string;
+};
+
+function integer(
+  value: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!value) return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max
+    ? parsed
+    : fallback;
+}
+
+export function getVoiceSttConfig(env: VoiceSttEnv): VoiceSttConfig {
+  const provider = (env.VOICE_STT_PROVIDER || VOICE_STT_DEFAULTS.provider)
+    .trim()
+    .toLowerCase();
+  if (provider !== 'openai')
+    throw new Error('지원하지 않는 음성 전사 공급자입니다.');
+
+  const model = (env.VOICE_STT_MODEL || VOICE_STT_DEFAULTS.model).trim();
+  if (!model || model.length > 100)
+    throw new Error('음성 전사 모델 설정이 올바르지 않습니다.');
+
+  return {
+    provider,
+    model,
+    maxDurationSeconds: integer(
+      env.VOICE_STT_MAX_DURATION_SECONDS,
+      VOICE_STT_DEFAULTS.maxDurationSeconds,
+      1,
+      300,
+    ),
+    maxFileSizeBytes: integer(
+      env.VOICE_STT_MAX_FILE_SIZE_BYTES,
+      VOICE_STT_DEFAULTS.maxFileSizeBytes,
+      1024,
+      25 * 1024 * 1024,
+    ),
+    timeoutMs: integer(
+      env.VOICE_STT_TIMEOUT_MS,
+      VOICE_STT_DEFAULTS.timeoutMs,
+      1_000,
+      60_000,
+    ),
+  };
+}

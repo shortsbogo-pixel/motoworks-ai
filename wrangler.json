@@ -15,6 +15,11 @@
   "vars": {
     "BOOTSTRAP_OWNER_EMAIL": "shortsbogo@gmail.com",
     "GEMINI_VISION_MODEL": "gemini-3.6-flash",
-    "GEMINI_PLATE_MODEL": "gemini-3.6-flash"
+    "GEMINI_PLATE_MODEL": "gemini-3.6-flash",
+    "VOICE_STT_PROVIDER": "openai",
+    "VOICE_STT_MODEL": "gpt-4o-mini-transcribe",
+    "VOICE_STT_MAX_DURATION_SECONDS": "60",
+    "VOICE_STT_MAX_FILE_SIZE_BYTES": "8388608",
+    "VOICE_STT_TIMEOUT_MS": "25000"
   }
 }

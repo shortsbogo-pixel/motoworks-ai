@@ -11,6 +11,12 @@ export type MotoworksEnv = {
   GEMINI_BASE_URL?: string;
   PLATE_HASH_SECRET?: string;
   SESSION_SECRET?: string;
+  OPENAI_API_KEY?: string;
+  VOICE_STT_PROVIDER?: string;
+  VOICE_STT_MODEL?: string;
+  VOICE_STT_MAX_DURATION_SECONDS?: string;
+  VOICE_STT_MAX_FILE_SIZE_BYTES?: string;
+  VOICE_STT_TIMEOUT_MS?: string;
 };
 
 export type Permission =
