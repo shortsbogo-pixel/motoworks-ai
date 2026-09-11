@@ -18,5 +18,6 @@ declare namespace Cloudflare {
     VOICE_EXTRACTOR_MODEL?: string;
     VOICE_EXTRACTOR_TIMEOUT_MS?: string;
     VOICE_EXTRACTOR_MAX_TRANSCRIPT_CHARS?: string;
+    VOICE_DRAFT_TTL_SECONDS?: string;
   }
 }

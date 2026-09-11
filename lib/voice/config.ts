@@ -13,6 +13,8 @@ export const VOICE_EXTRACTOR_DEFAULTS = {
   maxTranscriptChars: 6_000,
 } as const;
 
+export const VOICE_DRAFT_DEFAULT_TTL_SECONDS = 86_400;
+
 export type VoiceSttConfig = {
   provider: 'openai';
   model: string;
@@ -41,6 +43,10 @@ type VoiceExtractorEnv = {
   VOICE_EXTRACTOR_MODEL?: string;
   VOICE_EXTRACTOR_TIMEOUT_MS?: string;
   VOICE_EXTRACTOR_MAX_TRANSCRIPT_CHARS?: string;
+};
+
+type VoiceDraftEnv = {
+  VOICE_DRAFT_TTL_SECONDS?: string;
 };
 
 function integer(
@@ -124,4 +130,13 @@ export function getVoiceExtractorConfig(
       20_000,
     ),
   };
+}
+
+export function getVoiceDraftTtlSeconds(env: VoiceDraftEnv): number {
+  return integer(
+    env.VOICE_DRAFT_TTL_SECONDS,
+    VOICE_DRAFT_DEFAULT_TTL_SECONDS,
+    3_600,
+    7 * 24 * 60 * 60,
+  );
 }

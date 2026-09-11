@@ -12,6 +12,7 @@ import {
 import { validateVoiceWorkOrderDraft } from './validation';
 
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
+export const VOICE_EXTRACTION_PROMPT_VERSION = 'voice-p0-c5-v1';
 
 export const VOICE_EXTRACTION_SYSTEM_INSTRUCTION = [
   '너는 한국 이륜차 정비 발화를 구조화하는 안전한 데이터 추출기다.',
