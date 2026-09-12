@@ -16,6 +16,7 @@ import { VOICE_DRAFT_SCHEMA_VERSION } from '@/lib/voice/schema';
 import { createOpenAiSttProvider } from '@/lib/voice/stt-openai';
 import { validateVoiceAudio, VoiceSttError } from '@/lib/voice/stt';
 import {
+  hasPermission,
   HttpError,
   ORGANIZATION_ID,
   requirePermission,
@@ -91,6 +92,11 @@ type VehicleRow = {
   model_year: number | null;
 };
 
+// multipart framing and the three small text fields add bytes beyond the audio
+// itself. Keep the buffered request tightly bounded while still permitting an
+// audio file at the configured maximum size.
+const MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024;
+
 export async function POST(request: Request) {
   return handleVoiceDraftPost(request, {
     runtime: env as unknown as MotoworksEnv,
@@ -105,6 +111,32 @@ export async function handleVoiceDraftPost(
     const contentType = request.headers.get('content-type') || '';
     if (!/^multipart\/form-data(?:;|$)/i.test(contentType.trim()))
       throw new VoiceApiError(400, 'INVALID_MULTIPART');
+
+    // shopId is inside the multipart body, so authenticate and require at least
+    // one edit_extraction grant before materializing it. The exact shop grant is
+    // checked again after parsing.
+    const actor = await requirePermission(
+      request,
+      options.runtime,
+      'edit_extraction',
+    );
+
+    let sttConfig: VoiceSttConfig;
+    try {
+      sttConfig = options.sttConfig ?? getVoiceSttConfig(options.runtime);
+    } catch {
+      throw new VoiceApiError(503, 'VOICE_NOT_CONFIGURED');
+    }
+
+    const contentLength = parseContentLength(
+      request.headers.get('content-length'),
+    );
+    if (
+      contentLength !== null &&
+      contentLength > sttConfig.maxFileSizeBytes + MAX_MULTIPART_OVERHEAD_BYTES
+    ) {
+      throw new VoiceApiError(413, 'AUDIO_TOO_LARGE');
+    }
 
     let form: FormData;
     try {
@@ -129,17 +161,13 @@ export async function handleVoiceDraftPost(
       form.get('vehicleId'),
       'VEHICLE_REQUIRED',
     );
+    if (!hasPermission(actor, 'edit_extraction', shopId))
+      throw new VoiceApiError(403, 'FORBIDDEN');
+
     const audioValues = form.getAll('audio');
     if (audioValues.length !== 1 || !(audioValues[0] instanceof File))
       throw new VoiceApiError(400, 'AUDIO_REQUIRED');
     const audio = audioValues[0];
-
-    const actor = await requirePermission(
-      request,
-      options.runtime,
-      'edit_extraction',
-      shopId,
-    );
 
     const shop = await options.runtime.DB.prepare(
       `SELECT id FROM shops
@@ -163,11 +191,9 @@ export async function handleVoiceDraftPost(
     const declaredDurationSeconds = optionalDuration(
       form.get('durationSeconds'),
     );
-    let sttConfig: VoiceSttConfig;
     let extractorConfig: VoiceExtractorConfig;
     let ttlSeconds: number;
     try {
-      sttConfig = options.sttConfig ?? getVoiceSttConfig(options.runtime);
       extractorConfig =
         options.extractorConfig ?? getVoiceExtractorConfig(options.runtime);
       ttlSeconds =
@@ -321,6 +347,12 @@ function requiredIdentifier(
 function optionalDuration(value: FormDataEntryValue | null) {
   if (value === null) return undefined;
   return typeof value === 'string' ? Number(value) : Number.NaN;
+}
+
+function parseContentLength(value: string | null): number | null {
+  if (value === null || !/^\d+$/.test(value.trim())) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
 }
 
 async function sha256Hex(bytes: ArrayBuffer) {

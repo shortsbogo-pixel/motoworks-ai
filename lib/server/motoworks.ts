@@ -945,7 +945,7 @@ export async function resetLookupNoMatch(
 
 export async function logSecurityAudit(
   runtime: MotoworksEnv,
-  actorUserId: string,
+  actorUserId: string | null,
   action: string,
   entityType: string,
   entityId: string,
@@ -968,11 +968,13 @@ export async function logSecurityAudit(
         entityType,
         entityId,
         JSON.stringify(details),
-        request.headers.get('user-agent'),
+        actorUserId === null ? null : request.headers.get('user-agent'),
         Date.now(),
       )
       .run();
-  } catch (err) {
-    console.error('Security audit log failed:', err);
+  } catch {
+    // Do not forward database errors or bound values into logs. Authentication
+    // decisions must remain fail-closed even when observability storage fails.
+    console.error('Security audit log failed');
   }
 }

@@ -37,10 +37,10 @@ export async function POST(request: Request) {
     if (!rateCheck.allowed) {
       await logSecurityAudit(
         runtime,
-        `unauth:${email}`,
+        null,
         'auth.login_blocked',
         'rate_limit',
-        email,
+        'login',
         { reason: rateCheck.reason },
         request,
       );
@@ -74,10 +74,10 @@ export async function POST(request: Request) {
       const failure = await recordLoginFailure(runtime, email);
       await logSecurityAudit(
         runtime,
-        `unauth:${email}`,
+        null,
         'auth.login_failed',
-        'users',
-        email,
+        'authentication',
+        'login',
         { reason: 'user_not_found_or_no_password', consecutiveFailures: failure.consecutiveFailures },
         request,
       );
@@ -116,7 +116,7 @@ export async function POST(request: Request) {
         userRow.id,
         'auth.login_failed',
         'users',
-        email,
+        userRow.id,
         { reason: 'invalid_password', consecutiveFailures: failure.consecutiveFailures },
         request,
       );
@@ -154,7 +154,7 @@ export async function POST(request: Request) {
       'auth.login_success',
       'users',
       userRow.id,
-      { email: userRow.email },
+      { outcome: 'success' },
       request,
     );
 

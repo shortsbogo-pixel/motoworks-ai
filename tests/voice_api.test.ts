@@ -205,8 +205,29 @@ describe('POST /api/voice/work-order-draft authentication and scope', () => {
     await expectError(await run({ cookie: null }), 401, 'UNAUTHORIZED');
   });
 
+  it('세션 없는 oversized 요청은 body를 materialize하지 않는다', async () => {
+    const request = voiceRequest({
+      cookie: null,
+      headers: { 'Content-Length': String(9 * 1024 * 1024) },
+    });
+    const formData = vi.spyOn(request, 'formData');
+    await expectError(
+      await handleVoiceDraftPost(request, { runtime }),
+      401,
+      'UNAUTHORIZED',
+    );
+    expect(formData).not.toHaveBeenCalled();
+  });
+
   it('edit_extraction 권한 없는 사용자를 403으로 거절한다', async () => {
-    await expectError(await run({ cookie: viewerCookie }), 403, 'FORBIDDEN');
+    const request = voiceRequest({ cookie: viewerCookie });
+    const formData = vi.spyOn(request, 'formData');
+    await expectError(
+      await handleVoiceDraftPost(request, { runtime }),
+      403,
+      'FORBIDDEN',
+    );
+    expect(formData).not.toHaveBeenCalled();
   });
 
   it('다른 shop만 허용된 사용자를 403으로 거절한다', async () => {
@@ -264,19 +285,43 @@ describe('POST /api/voice/work-order-draft authentication and scope', () => {
 
 describe('POST /api/voice/work-order-draft audio and provider errors', () => {
   it('multipart가 아닌 요청을 400으로 거절한다', async () => {
-    const response = await handleVoiceDraftPost(
-      new Request('http://localhost/api/voice/work-order-draft', {
+    const request = new Request(
+      'http://localhost/api/voice/work-order-draft',
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
-      }),
-      { runtime },
+      },
     );
+    const formData = vi.spyOn(request, 'formData');
+    const response = await handleVoiceDraftPost(request, { runtime });
     await expectError(response, 400, 'INVALID_MULTIPART');
+    expect(formData).not.toHaveBeenCalled();
+  });
+
+  it('Content-Length가 body 상한을 넘으면 파싱 전에 413을 반환한다', async () => {
+    const request = voiceRequest({
+      headers: { 'Content-Length': String(9 * 1024 * 1024) },
+    });
+    const formData = vi.spyOn(request, 'formData');
+    await expectError(
+      await handleVoiceDraftPost(request, { runtime }),
+      413,
+      'AUDIO_TOO_LARGE',
+    );
+    expect(formData).not.toHaveBeenCalled();
   });
 
   it('audio 누락을 400으로 거절한다', async () => {
     await expectError(await run({ audio: null }), 400, 'AUDIO_REQUIRED');
+  });
+
+  it('빈 audio 파일을 400으로 거절한다', async () => {
+    await expectError(
+      await run({ audio: audioFile('') }),
+      400,
+      'AUDIO_REQUIRED',
+    );
   });
 
   it('대체 파일 필드명을 허용하지 않는다', async () => {
@@ -293,7 +338,26 @@ describe('POST /api/voice/work-order-draft audio and provider errors', () => {
       'large.webm',
       { type: 'audio/webm' },
     );
-    await expectError(await run({ audio }), 413, 'AUDIO_TOO_LARGE');
+    const request = voiceRequest({ audio });
+    expect(request.headers.get('content-length')).toBeNull();
+    await expectError(
+      await handleVoiceDraftPost(request, { runtime }),
+      413,
+      'AUDIO_TOO_LARGE',
+    );
+  });
+
+  it('조작된 작은 Content-Length 뒤의 실제 oversized audio도 413으로 거절한다', async () => {
+    const audio = new File(
+      [new Uint8Array(8 * 1024 * 1024 + 1)],
+      'large.webm',
+      { type: 'audio/webm' },
+    );
+    await expectError(
+      await run({ audio, headers: { 'Content-Length': '1' } }),
+      413,
+      'AUDIO_TOO_LARGE',
+    );
   });
 
   it('지원하지 않는 MIME을 415로 거절한다', async () => {
@@ -652,9 +716,10 @@ type RunOptions = {
   runtime?: MotoworksEnv;
   nowValues?: number[];
   extractorConfig?: VoiceExtractorConfig;
+  headers?: Record<string, string>;
 };
 
-async function run(options: RunOptions = {}) {
+function voiceRequest(options: RunOptions = {}) {
   const form = new FormData();
   const shopId = options.shopId === undefined ? 'yongjeon' : options.shopId;
   const vehicleId =
@@ -672,11 +737,17 @@ async function run(options: RunOptions = {}) {
     options.cookie === undefined ? ownerCookie : options.cookie;
   const headers = new Headers();
   if (selectedCookie) headers.set('Cookie', selectedCookie);
-  const request = new Request('http://localhost/api/voice/work-order-draft', {
+  for (const [key, value] of Object.entries(options.headers ?? {}))
+    headers.set(key, value);
+  return new Request('http://localhost/api/voice/work-order-draft', {
     method: 'POST',
     headers,
     body: form,
   });
+}
+
+async function run(options: RunOptions = {}) {
+  const request = voiceRequest(options);
   const times = [
     ...(options.nowValues ?? [1_700_000_000_000, 1_700_000_000_250]),
   ];

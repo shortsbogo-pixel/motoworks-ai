@@ -7,7 +7,6 @@ import {
   createSessionToken,
   ensureBaseSeed,
   hashPassword,
-  ORGANIZATION_ID,
   recordLoginFailure,
   resetLoginFailure,
   timingSafeEqual,
@@ -148,7 +147,7 @@ describe('보안 및 인증 메커니즘 무결성 검증 (tests/auth_security.t
         3600,
       );
 
-      const [payloadPart, sigPart] = token.split('.');
+      const [, sigPart] = token.split('.');
       // 페이로드 임의 변경 (관리자로 위조 시도)
       const fakePayloadPart = btoa(JSON.stringify({ userId: 'user:owner', email: 'shortsbogo@gmail.com' }))
         .replace(/\+/g, '-')
@@ -240,6 +239,131 @@ describe('보안 및 인증 메커니즘 무결성 검증 (tests/auth_security.t
       // 테스트 후 정상화 리셋
       await resetLoginFailure(mockEnv, targetEmail);
     });
+
+    it('알 수 없는 계정과 기존 계정의 차단 Audit을 동일한 비식별 형식으로 기록한다', async () => {
+      const { POST: postLogin } = await import('../app/api/auth/login/route');
+      const existingEmail = 'shortsbogo@gmail.com';
+      const unknownEmail = 'missing-rate-limit@test.invalid';
+      const before = await d1
+        .prepare(
+          `SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'auth.login_blocked'`,
+        )
+        .first<{ count: number }>();
+
+      try {
+        await blockLogin(existingEmail);
+        await blockLogin(unknownEmail);
+
+        const existingResponse = await postLogin(
+          loginRequest(
+            existingEmail,
+            'ExistingBlockedPassword!',
+            `client ${existingEmail}`,
+          ),
+        );
+        const unknownResponse = await postLogin(
+          loginRequest(
+            unknownEmail,
+            'UnknownBlockedPassword!',
+            'client bearer-token-marker',
+          ),
+        );
+        const existingBody = (await existingResponse.json()) as {
+          error: string;
+        };
+        const unknownBody = (await unknownResponse.json()) as {
+          error: string;
+        };
+
+        expect(existingResponse.status).toBe(429);
+        expect(unknownResponse.status).toBe(429);
+        expect(unknownBody).toEqual(existingBody);
+        expect(unknownResponse.headers.get('Retry-After')).toBe(
+          existingResponse.headers.get('Retry-After'),
+        );
+
+        const audits = await d1
+          .prepare(
+            `SELECT actor_user_id, entity_type, entity_id, after_json, user_agent
+               FROM audit_logs
+              WHERE action = 'auth.login_blocked'
+              ORDER BY rowid DESC
+              LIMIT 2`,
+          )
+          .all<{
+            actor_user_id: string | null;
+            entity_type: string;
+            entity_id: string;
+            after_json: string;
+            user_agent: string | null;
+          }>();
+        expect(audits.results).toHaveLength(2);
+        for (const audit of audits.results) {
+          expect(audit.actor_user_id).toBeNull();
+          expect(audit.entity_type).toBe('rate_limit');
+          expect(audit.entity_id).toBe('login');
+          expect(audit.user_agent).toBeNull();
+          expect(audit.after_json).not.toContain(existingEmail);
+          expect(audit.after_json).not.toContain(unknownEmail);
+          expect(audit.after_json).not.toMatch(/Password|token|\b(?:\d{1,3}\.){3}\d{1,3}\b/i);
+        }
+
+        const after = await d1
+          .prepare(
+            `SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'auth.login_blocked'`,
+          )
+          .first<{ count: number }>();
+        expect(after!.count - before!.count).toBe(2);
+      } finally {
+        await resetLoginFailure(mockEnv, existingEmail);
+        await resetLoginFailure(mockEnv, unknownEmail);
+      }
+    });
+
+    it('Audit 저장 실패에도 차단을 유지하고 DB 오류나 자격정보를 로그에 남기지 않는다', async () => {
+      const { POST: postLogin } = await import('../app/api/auth/login/route');
+      const targetEmail = 'audit-failure@test.invalid';
+      const password = 'NeverLogThisPassword!';
+      const originalEnv = mockEnv;
+      const consoleError = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => {});
+
+      try {
+        await blockLogin(targetEmail);
+        mockEnv = {
+          ...originalEnv,
+          DB: {
+            prepare(query: string) {
+              if (/INSERT INTO audit_logs/i.test(query)) {
+                return {
+                  bind() {
+                    return {
+                      async run() {
+                        throw new Error('PRIVATE_DATABASE_ERROR_MARKER');
+                      },
+                    };
+                  },
+                } as unknown as D1PreparedStatement;
+              }
+              return d1.prepare(query);
+            },
+          } as unknown as D1Database,
+        };
+
+        const response = await postLogin(loginRequest(targetEmail, password));
+        expect(response.status).toBe(429);
+        expect(consoleError).toHaveBeenCalledWith('Security audit log failed');
+        const logged = JSON.stringify(consoleError.mock.calls);
+        expect(logged).not.toContain(targetEmail);
+        expect(logged).not.toContain(password);
+        expect(logged).not.toContain('PRIVATE_DATABASE_ERROR_MARKER');
+      } finally {
+        mockEnv = originalEnv;
+        await resetLoginFailure(mockEnv, targetEmail);
+        consoleError.mockRestore();
+      }
+    });
   });
 
   describe('5. /api/auth/me 및 /api/auth/logout 세션 라이프사이클', () => {
@@ -258,7 +382,9 @@ describe('보안 및 인증 메커니즘 무결성 검증 (tests/auth_security.t
       });
       const meRes = await getMe(meReq);
       expect(meRes.status).toBe(200);
-      const meData = (await meRes.json()) as any;
+      const meData = (await meRes.json()) as {
+        user: { email: string; isOwner: boolean };
+      };
       expect(meData.user.email).toBe('shortsbogo@gmail.com');
       expect(meData.user.isOwner).toBe(true);
 
@@ -275,3 +401,21 @@ describe('보안 및 인증 메커니즘 무결성 검증 (tests/auth_security.t
     });
   });
 });
+
+function loginRequest(email: string, password: string, userAgent?: string) {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (userAgent) headers.set('User-Agent', userAgent);
+  return new Request('http://localhost:5173/api/auth/login', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+async function blockLogin(email: string) {
+  await resetLoginFailure(mockEnv, email);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await recordLoginFailure(mockEnv, email);
+  }
+  expect((await checkLoginRateLimit(mockEnv, email)).allowed).toBe(false);
+}
