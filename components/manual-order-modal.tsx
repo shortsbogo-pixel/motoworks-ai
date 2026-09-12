@@ -30,6 +30,7 @@ import {
   mergeVoiceNotes,
   normalizeVoiceDraftResponse,
   safeVoiceErrorMessage,
+  voiceDraftOrderReference,
   voiceDraftToForm,
   type AppliedVoiceDraftMeta,
   type VoiceDraftPreview,
@@ -373,6 +374,9 @@ export function ManualOrderModal({
     setVoiceError(null);
     setVoicePreview(null);
     setVoiceApplyConfirm(false);
+    setAppliedVoiceMeta(null);
+    setAppliedVoiceItemIds([]);
+    setVoiceZeroPriceConfirmed(false);
     const requestGeneration = voiceRequestGenerationRef.current;
     const requestShopId = shopId;
 
@@ -740,6 +744,7 @@ export function ManualOrderModal({
         paymentNote: paymentNote.trim() || undefined,
         notes: orderNotes.trim() || undefined,
         requestImmediateApproval: Boolean(canDecide && requestImmediateApproval),
+        ...voiceDraftOrderReference(appliedVoiceMeta),
       };
 
       const res = await fetch('/api/orders', {
@@ -748,14 +753,24 @@ export function ManualOrderModal({
         body: JSON.stringify(payload),
       });
 
-      const data = (await res.json()) as any;
+      const data = (await res.json()) as unknown;
 
       if (!res.ok) {
-        throw new Error(data.error || '전표 등록에 실패했습니다.');
+        throw new Error(safeVoiceErrorMessage(data, '전표 등록에 실패했습니다.'));
+      }
+
+      const orderId =
+        data && typeof data === 'object' ? Reflect.get(data, 'orderId') : undefined;
+      const orderStatus =
+        data && typeof data === 'object' ? Reflect.get(data, 'status') : undefined;
+      const duplicate =
+        data && typeof data === 'object' ? Reflect.get(data, 'duplicate') : undefined;
+      if (typeof orderId !== 'string' || typeof orderStatus !== 'string') {
+        throw new Error('전표 등록 응답이 올바르지 않습니다.');
       }
 
       // 성공 콜백 호출
-      onSuccess(data.orderId, data.status, Boolean(data.duplicate));
+      onSuccess(orderId, orderStatus, Boolean(duplicate));
       handleClose();
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '저장 중 오류가 발생했습니다.');

@@ -7,6 +7,7 @@ import {
   mergeVoiceNotes,
   normalizeVoiceDraftResponse,
   safeVoiceErrorMessage,
+  voiceDraftOrderReference,
   voiceDraftToForm,
 } from '../lib/client/voice-draft-form';
 import {
@@ -264,6 +265,18 @@ describe('C7 voice recorder capability and lifecycle', () => {
 });
 
 describe('C7 vehicle, response, and form boundaries', () => {
+  it('preview 또는 미적용 상태에는 order 저장 metadata를 만들지 않는다', () => {
+    expect(voiceDraftOrderReference(null)).toEqual({});
+  });
+
+  it('명시적으로 적용된 최소 Draft metadata만 order 저장 참조로 만든다', () => {
+    const preview = normalizeVoiceDraftResponse(validResponse());
+    expect(voiceDraftOrderReference(preview.meta)).toEqual({
+      voiceDraftId: 'voice-draft:test',
+      voiceDraftVersion: 1,
+    });
+  });
+
   it('차량 미선택 시 녹음을 금지한다', () => {
     expect(
       canRecordVoice({

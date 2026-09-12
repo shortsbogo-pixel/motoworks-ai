@@ -17,6 +17,14 @@ export interface VoiceDraftPreview {
   draft: VoiceWorkOrderDraft;
 }
 
+export function voiceDraftOrderReference(meta: AppliedVoiceDraftMeta | null):
+  | Record<string, never>
+  | { voiceDraftId: string; voiceDraftVersion: number } {
+  return meta
+    ? { voiceDraftId: meta.draftId, voiceDraftVersion: meta.draftVersion }
+    : {};
+}
+
 export interface VoiceFormItem {
   id: string;
   name: string;
@@ -130,8 +138,10 @@ export function isCurrentVoiceRequest(input: {
   );
 }
 
-export function safeVoiceErrorMessage(value: unknown): string {
-  const fallback = '음성 초안을 만들지 못했습니다. 기존 수기 입력을 이용해 주세요.';
+export function safeVoiceErrorMessage(
+  value: unknown,
+  fallback = '음성 초안을 만들지 못했습니다. 기존 수기 입력을 이용해 주세요.',
+): string {
   if (!value || typeof value !== 'object') return fallback;
   const error = Reflect.get(value, 'error');
   if (typeof error === 'string' && error.length <= 200) return error;
