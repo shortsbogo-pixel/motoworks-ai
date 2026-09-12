@@ -12,6 +12,9 @@
     "lint": "oxlint",
     "format": "oxfmt",
     "db:generate": "drizzle-kit generate",
+    "db:local:plan": "node migrate-local-d1.mjs --dry-run",
+    "db:local:apply": "node migrate-local-d1.mjs --apply --confirm-local-only",
+    "db:local:verify": "node migrate-local-d1.mjs --verify",
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "tsc --noEmit"
   },

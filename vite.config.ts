@@ -1,29 +1,41 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sites } from '@openai/sites-vite-plugin';
 import tailwindcss from '@tailwindcss/postcss';
 import vinext from 'vinext';
 import { defineConfig, type UserConfig } from 'vite';
 import hostingConfig from './.openai/hosting.json';
 
-const SITE_CREATOR_PLACEHOLDER_DATABASE_ID =
-  '00000000-0000-4000-8000-000000000000';
-
 const { d1, r2 } = hostingConfig;
+
+type LocalD1Manifest = {
+  repositoryRoot: string;
+  persistenceRoot: string;
+  binding: string;
+  databaseName: string;
+  localIdentity: string;
+};
+
+const repositoryRoot = path.dirname(fileURLToPath(import.meta.url));
+const localD1Manifest = JSON.parse(
+  fs.readFileSync(path.join(repositoryRoot, 'local-d1.manifest.json'), 'utf8'),
+) as LocalD1Manifest;
+const localD1PersistenceRoot = path.resolve(
+  repositoryRoot,
+  localD1Manifest.persistenceRoot,
+);
+
+if (d1 !== localD1Manifest.binding) {
+  throw new Error('Local D1 binding must match the canonical manifest');
+}
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === 'seatbelt';
 
-const localBindingConfig = {
+const sharedBindingConfig = {
   main: 'vinext/server/fetch-handler',
   compatibility_flags: ['nodejs_compat'],
-  d1_databases: d1
-    ? [
-        {
-          binding: d1,
-          database_name: 'motoworks-db',
-          database_id: '29bebecb-3552-4da7-a099-4622392a059d',
-        },
-      ]
-    : [],
   r2_buckets: r2
     ? [
         {
@@ -34,7 +46,32 @@ const localBindingConfig = {
     : [],
 };
 
-export default defineConfig(async () => {
+const productionBindingConfig = {
+  ...sharedBindingConfig,
+  d1_databases: d1
+    ? [
+        {
+          binding: d1,
+          database_name: 'motoworks-db',
+          database_id: '29bebecb-3552-4da7-a099-4622392a059d',
+        },
+      ]
+    : [],
+};
+
+const localBindingConfig = {
+  ...sharedBindingConfig,
+  d1_databases: [
+    {
+      binding: localD1Manifest.binding,
+      database_name: localD1Manifest.databaseName,
+      database_id: localD1Manifest.localIdentity,
+    },
+  ],
+};
+
+export default defineConfig(async ({ command }) => {
+  const isLocalDevelopment = command === 'serve';
   // Keep Wrangler and Miniflare state project-local. These are non-secret tool
   // settings; application environment belongs in ignored `.env*` files.
   process.env.WRANGLER_WRITE_LOGS ??= 'false';
@@ -58,7 +95,10 @@ export default defineConfig(async () => {
       sites(),
       cloudflare({
         viteEnvironment: { name: 'rsc', childEnvironments: ['ssr'] },
-        config: localBindingConfig,
+        config: isLocalDevelopment ? localBindingConfig : productionBindingConfig,
+        ...(isLocalDevelopment
+          ? { persistState: { path: localD1PersistenceRoot } }
+          : {}),
       }),
     ],
   } as UserConfig;
