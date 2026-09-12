@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -22,6 +22,25 @@ import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { useDesignTheme } from '@/components/app-shell';
 import { optimizeReceiptImage, generatePreviewDataUrl } from '@/lib/client/image-optimizer';
+import {
+  canRecordVoice,
+  createVoiceDraftFormData,
+  isCurrentVoiceRequest,
+  isVoiceFieldUncertain,
+  mergeVoiceNotes,
+  normalizeVoiceDraftResponse,
+  safeVoiceErrorMessage,
+  voiceDraftToForm,
+  type AppliedVoiceDraftMeta,
+  type VoiceDraftPreview,
+} from '@/lib/client/voice-draft-form';
+import {
+  abortVoiceRequest,
+  selectVoiceRecorderMime,
+  VoiceRecorderSession,
+  voiceRecordingUnavailableReason,
+  type VoiceRecorderMode,
+} from '@/lib/client/voice-recorder';
 
 export interface VehicleCandidate {
   vehicleId: string;
@@ -69,6 +88,23 @@ const COMMON_SERVICE_ITEMS = [
   { name: '배터리 교체 및 충전계통 점검', unitPrice: 55000 },
   { name: '정기 종합 점검 및 공임', unitPrice: 30000 },
 ];
+
+type VoiceUiState =
+  | 'idle'
+  | 'requesting_permission'
+  | 'recording'
+  | 'processing'
+  | 'review'
+  | 'error';
+
+const VOICE_STATE_LABELS: Record<VoiceUiState, string> = {
+  idle: '음성으로 정비내용 입력',
+  requesting_permission: '마이크 권한 확인 중',
+  recording: '녹음 중 · 손을 떼면 처리',
+  processing: '음성을 전사하고 정비 초안을 만드는 중',
+  review: '음성 초안을 확인해 주세요',
+  error: '음성 입력을 완료하지 못했습니다',
+};
 
 export function ManualOrderModal({
   isOpen,
@@ -135,9 +171,49 @@ export function ManualOrderModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  // Voice Draft는 오디오나 transcript 없이 검토용 최소 필드와 C8용 metadata만 메모리에 둔다.
+  const [voiceUiState, setVoiceUiState] = useState<VoiceUiState>('idle');
+  const [voiceMode, setVoiceMode] = useState<VoiceRecorderMode>('hold');
+  const [voiceElapsedSeconds, setVoiceElapsedSeconds] = useState(0);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voicePreview, setVoicePreview] = useState<VoiceDraftPreview | null>(null);
+  const [voiceApplyConfirm, setVoiceApplyConfirm] = useState(false);
+  const [appliedVoiceMeta, setAppliedVoiceMeta] =
+    useState<AppliedVoiceDraftMeta | null>(null);
+  const [appliedVoiceItemIds, setAppliedVoiceItemIds] = useState<string[]>([]);
+  const [voiceZeroPriceConfirmed, setVoiceZeroPriceConfirmed] = useState(false);
+
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plateInputRef = useRef<HTMLInputElement>(null);
+  const voiceRecorderRef = useRef<VoiceRecorderSession | null>(null);
+  const voiceAbortRef = useRef<AbortController | null>(null);
+  const voiceRequestGenerationRef = useRef(0);
+  const voiceScopeRef = useRef({ shopId, vehicleId: selectedVehicle?.vehicleId });
+
+  const cancelVoiceActivity = useCallback((nextState: VoiceUiState = 'idle') => {
+    voiceRequestGenerationRef.current += 1;
+    abortVoiceRequest(voiceAbortRef.current);
+    voiceAbortRef.current = null;
+    voiceRecorderRef.current?.cancel();
+    voiceRecorderRef.current = null;
+    setVoiceElapsedSeconds(0);
+    setVoiceUiState(nextState);
+  }, []);
+
+  const discardVoiceDraft = useCallback(() => {
+    cancelVoiceActivity('idle');
+    setVoiceError(null);
+    setVoicePreview(null);
+    setVoiceApplyConfirm(false);
+    setAppliedVoiceMeta(null);
+    setAppliedVoiceItemIds([]);
+    setVoiceZeroPriceConfirmed(false);
+  }, [cancelVoiceActivity]);
+
+  useEffect(() => {
+    voiceScopeRef.current = { shopId, vehicleId: selectedVehicle?.vehicleId };
+  }, [shopId, selectedVehicle?.vehicleId]);
 
   // 모달 라이프사이클: 열릴 때 키 1회 생성
   useEffect(() => {
@@ -152,13 +228,26 @@ export function ManualOrderModal({
       setSubmitError(null);
       setLookupError(null);
       setLookupNotice(null);
+      discardVoiceDraft();
     } else {
       setIdempotencyKey('');
+      discardVoiceDraft();
       if (imagePreview && imagePreview.startsWith('blob:')) URL.revokeObjectURL(imagePreview);
       setImagePreview(null);
       setImageFile(null);
     }
-  }, [isOpen, initialPlate]);
+  }, [isOpen, initialPlate, discardVoiceDraft]);
+
+  useEffect(
+    () => () => {
+      voiceRequestGenerationRef.current += 1;
+      abortVoiceRequest(voiceAbortRef.current);
+      voiceRecorderRef.current?.dispose();
+      voiceAbortRef.current = null;
+      voiceRecorderRef.current = null;
+    },
+    [],
+  );
 
   // 총 금액 자동 계산
   const totalAmount = items.reduce((sum, it) => sum + (Number(it.amount) || 0), 0);
@@ -167,6 +256,234 @@ export function ManualOrderModal({
   useEffect(() => {
     setPaymentAmount(totalAmount);
   }, [totalAmount]);
+
+  const uploadVoiceDraft = async (
+    audio: Blob,
+    durationSeconds: number,
+    requestGeneration: number,
+    requestShopId: string,
+    requestVehicleId: string,
+  ) => {
+    if (
+      !isCurrentVoiceRequest({
+        requestGeneration,
+        currentGeneration: voiceRequestGenerationRef.current,
+        requestShopId,
+        currentShopId: voiceScopeRef.current.shopId,
+        requestVehicleId,
+        currentVehicleId: voiceScopeRef.current.vehicleId,
+      })
+    ) {
+      return;
+    }
+
+    setVoiceUiState('processing');
+    setVoiceError(null);
+    const controller = new AbortController();
+    voiceAbortRef.current = controller;
+    let safeFailureMessage =
+      '음성 초안을 만들지 못했습니다. 기존 수기 입력을 이용해 주세요.';
+
+    try {
+      const formData = createVoiceDraftFormData({
+        shopId: requestShopId,
+        vehicleId: requestVehicleId,
+        audio,
+        durationSeconds,
+      });
+      const response = await fetch('/api/voice/work-order-draft', {
+        method: 'POST',
+        body: formData,
+        signal: controller.signal,
+      });
+      const responseBody: unknown = await response.json().catch(() => null);
+      if (!response.ok) {
+        safeFailureMessage = safeVoiceErrorMessage(responseBody);
+        throw new Error('voice request failed');
+      }
+
+      let preview: VoiceDraftPreview;
+      try {
+        preview = normalizeVoiceDraftResponse(responseBody);
+      } catch {
+        throw new Error('voice response invalid');
+      }
+      if (
+        !isCurrentVoiceRequest({
+          requestGeneration,
+          currentGeneration: voiceRequestGenerationRef.current,
+          requestShopId,
+          currentShopId: voiceScopeRef.current.shopId,
+          requestVehicleId,
+          currentVehicleId: voiceScopeRef.current.vehicleId,
+        }) ||
+        preview.meta.shopId !== requestShopId ||
+        preview.meta.vehicleId !== requestVehicleId
+      ) {
+        return;
+      }
+
+      setVoicePreview(preview);
+      setVoiceUiState('review');
+    } catch {
+      if (controller.signal.aborted) return;
+      setVoiceError(safeFailureMessage);
+      setVoiceUiState('error');
+    } finally {
+      if (voiceAbortRef.current === controller) voiceAbortRef.current = null;
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    const requestVehicleId = selectedVehicle?.vehicleId;
+    if (
+      !canRecordVoice({
+        vehicleId: requestVehicleId,
+        vehicleShopId: selectedVehicle?.shopId,
+        shopId,
+        isNewVehicle,
+        isBusy:
+          voiceUiState === 'requesting_permission' ||
+          voiceUiState === 'recording' ||
+          voiceUiState === 'processing',
+      }) ||
+      !requestVehicleId
+    ) {
+      setVoiceError(
+        '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.',
+      );
+      return;
+    }
+
+    const getUserMedia: unknown = navigator.mediaDevices
+      ? Reflect.get(navigator.mediaDevices, 'getUserMedia')
+      : undefined;
+    const unavailableReason = voiceRecordingUnavailableReason({
+      isSecureContext: window.isSecureContext,
+      hasGetUserMedia: typeof getUserMedia === 'function',
+      hasMediaRecorder: typeof MediaRecorder !== 'undefined',
+    });
+    if (unavailableReason) {
+      setVoiceError(unavailableReason);
+      setVoiceUiState('error');
+      return;
+    }
+
+    cancelVoiceActivity('requesting_permission');
+    setVoiceError(null);
+    setVoicePreview(null);
+    setVoiceApplyConfirm(false);
+    const requestGeneration = voiceRequestGenerationRef.current;
+    const requestShopId = shopId;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (
+        requestGeneration !== voiceRequestGenerationRef.current ||
+        voiceScopeRef.current.shopId !== requestShopId ||
+        voiceScopeRef.current.vehicleId !== requestVehicleId
+      ) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+
+      const supportCheck: unknown = Reflect.get(MediaRecorder, 'isTypeSupported');
+      const mimeType = selectVoiceRecorderMime(
+        typeof supportCheck === 'function'
+          ? (candidate) =>
+              Boolean(Reflect.apply(supportCheck, MediaRecorder, [candidate]))
+          : undefined,
+      );
+      let recorder: MediaRecorder;
+      try {
+        recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+      } catch {
+        for (const track of stream.getTracks()) track.stop();
+        throw new Error(
+          '이 브라우저에서는 음성 녹음을 사용할 수 없습니다. 기존 수기 입력을 이용해 주세요.',
+        );
+      }
+
+      const session = new VoiceRecorderSession({
+        recorder,
+        stream,
+        mimeType,
+        onElapsed: setVoiceElapsedSeconds,
+        onComplete: (blob, recordedDurationSeconds) => {
+          voiceRecorderRef.current = null;
+          void uploadVoiceDraft(
+            blob,
+            recordedDurationSeconds,
+            requestGeneration,
+            requestShopId,
+            requestVehicleId,
+          );
+        },
+        onError: (message) => {
+          if (requestGeneration !== voiceRequestGenerationRef.current) return;
+          voiceRecorderRef.current = null;
+          setVoiceError(message);
+          setVoiceUiState('error');
+        },
+      });
+      voiceRecorderRef.current = session;
+      if (session.start()) {
+        setVoiceElapsedSeconds(0);
+        setVoiceUiState('recording');
+      }
+    } catch (error) {
+      if (requestGeneration !== voiceRequestGenerationRef.current) return;
+      setVoiceError(
+        error instanceof Error && error.name === 'NotAllowedError'
+          ? '마이크 권한이 거부되었습니다. 기존 수기 입력을 이용해 주세요.'
+          : error instanceof Error
+            ? error.message
+            : '이 브라우저에서는 음성 녹음을 사용할 수 없습니다. 기존 수기 입력을 이용해 주세요.',
+      );
+      setVoiceUiState('error');
+    }
+  };
+
+  const applyVoiceDraft = () => {
+    if (!voicePreview) return;
+    if (items.length > 0 || orderNotes.trim()) {
+      setVoiceApplyConfirm(true);
+      return;
+    }
+    commitVoiceDraftToForm();
+  };
+
+  const commitVoiceDraftToForm = () => {
+    if (!voicePreview) return;
+    const mapped = voiceDraftToForm(voicePreview);
+    setItems(mapped.items);
+    setOrderNotes((current) => mergeVoiceNotes(current, mapped.notes));
+    setAppliedVoiceMeta(voicePreview.meta);
+    setAppliedVoiceItemIds(mapped.items.map((item) => item.id));
+    setVoiceZeroPriceConfirmed(false);
+    setVoiceApplyConfirm(false);
+    setVoicePreview(null);
+    setVoiceUiState('idle');
+  };
+
+  const handleVoiceModeChange = (mode: VoiceRecorderMode) => {
+    if (mode === voiceMode) return;
+    cancelVoiceActivity('idle');
+    setVoiceMode(mode);
+    setVoiceError(null);
+  };
+
+  const handleClose = () => {
+    discardVoiceDraft();
+    onClose();
+  };
+
+  const handleReturnToLookup = () => {
+    discardVoiceDraft();
+    setStep('lookup');
+  };
 
   // 번호판 이미지 업로드 및 AI 판독
   const handleImageSelected = async (file: File) => {
@@ -301,6 +618,7 @@ export function ManualOrderModal({
 
   // 후보 차량 선택
   const handleSelectCandidate = (cand: VehicleCandidate) => {
+    discardVoiceDraft();
     setSelectedVehicle(cand);
     setIsNewVehicle(false);
     setCustomPlate(cand.fullPlate);
@@ -309,6 +627,7 @@ export function ManualOrderModal({
 
   // 신규 차량으로 등록 선택
   const handleRegisterAsNew = () => {
+    discardVoiceDraft();
     setSelectedVehicle(null);
     setIsNewVehicle(true);
     setStep('entry');
@@ -375,6 +694,29 @@ export function ManualOrderModal({
       if (items.length === 0) {
         throw new Error('최소 1개 이상의 정비 항목이 필요합니다.');
       }
+      for (const item of items) {
+        if (!item.name.trim()) throw new Error('정비 항목명을 입력해주세요.');
+        if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+          throw new Error('정비 항목 수량은 0보다 커야 합니다.');
+        }
+        if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0) {
+          throw new Error('정비 항목 단가는 0 이상이어야 합니다.');
+        }
+        if (item.amount !== item.quantity * item.unitPrice) {
+          throw new Error('정비 항목 금액을 다시 확인해주세요.');
+        }
+      }
+
+      const appliedVoiceItems = items.filter((item) =>
+        appliedVoiceItemIds.includes(item.id),
+      );
+      if (
+        appliedVoiceItems.length > 0 &&
+        appliedVoiceItems.every((item) => item.unitPrice === 0) &&
+        !voiceZeroPriceConfirmed
+      ) {
+        throw new Error('음성으로 추가된 항목의 0원 가격을 확인해주세요.');
+      }
 
       const payload = {
         idempotencyKey, // 멱등성 방어 키 (재시도 시에도 동일)
@@ -414,11 +756,62 @@ export function ManualOrderModal({
 
       // 성공 콜백 호출
       onSuccess(data.orderId, data.status, Boolean(data.duplicate));
-      onClose();
+      handleClose();
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : '저장 중 오류가 발생했습니다.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const voiceBusy =
+    voiceUiState === 'requesting_permission' ||
+    voiceUiState === 'recording' ||
+    voiceUiState === 'processing';
+  const voiceCanRecord = canRecordVoice({
+    vehicleId: selectedVehicle?.vehicleId,
+    vehicleShopId: selectedVehicle?.shopId,
+    shopId,
+    isNewVehicle,
+    isBusy: voiceBusy,
+  });
+  const appliedVoiceItems = items.filter((item) =>
+    appliedVoiceItemIds.includes(item.id),
+  );
+  const allAppliedVoicePricesAreZero =
+    appliedVoiceItems.length > 0 &&
+    appliedVoiceItems.every((item) => item.unitPrice === 0);
+
+  const handlePttPointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (voiceMode !== 'hold' || event.button !== 0 || voiceBusy) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    void startVoiceRecording();
+  };
+
+  const handlePttPointerUp = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (voiceMode !== 'hold' || event.button !== 0) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!voiceRecorderRef.current?.stop()) cancelVoiceActivity('idle');
+  };
+
+  const handlePttPointerCancel = () => {
+    if (voiceMode === 'hold') cancelVoiceActivity('idle');
+  };
+
+  const handleTapRecording = () => {
+    if (
+      voiceMode !== 'tap' ||
+      voiceUiState === 'requesting_permission' ||
+      voiceUiState === 'processing'
+    ) {
+      return;
+    }
+    if (voiceUiState === 'recording') {
+      voiceRecorderRef.current?.stop();
+    } else {
+      void startVoiceRecording();
     }
   };
 
@@ -487,7 +880,7 @@ export function ManualOrderModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="닫기"
             className={`rounded-lg p-2 transition ${
               isEnterprise
@@ -686,7 +1079,7 @@ export function ManualOrderModal({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => setStep('lookup')}
+                  onClick={handleReturnToLookup}
                   className="text-xs text-slate-400 hover:text-white"
                 >
                   다시 검색
@@ -779,7 +1172,7 @@ export function ManualOrderModal({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setStep('lookup')}
+                    onClick={handleReturnToLookup}
                     className="text-xs text-slate-400 hover:text-white underline"
                   >
                     차량 다시 찾기
@@ -853,6 +1246,343 @@ export function ManualOrderModal({
                 )}
               </div>
 
+              {/* 기존 차량을 직접 선택한 경우에만 사용할 수 있는 Voice Draft */}
+              <section
+                className={`rounded-xl border p-4 space-y-4 ${
+                  isEnterprise
+                    ? 'border-blue-200 bg-blue-50/70'
+                    : 'border-cyan-500/30 bg-cyan-500/5'
+                }`}
+                aria-label="음성 정비 초안"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-black text-slate-200">
+                      Voice Draft
+                    </h3>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      차량을 확인한 뒤 정비내용만 말해 주세요. 가격은 자동 입력되지 않습니다.
+                    </p>
+                  </div>
+                  <div className="flex rounded-lg border border-slate-700 p-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => handleVoiceModeChange('hold')}
+                      aria-pressed={voiceMode === 'hold'}
+                      disabled={voiceBusy}
+                      className={`rounded px-2.5 py-1.5 font-bold ${
+                        voiceMode === 'hold'
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      누르고 말하기
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleVoiceModeChange('tap')}
+                      aria-pressed={voiceMode === 'tap'}
+                      disabled={voiceBusy}
+                      className={`rounded px-2.5 py-1.5 font-bold ${
+                        voiceMode === 'tap'
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      탭 시작/종료
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onPointerDown={handlePttPointerDown}
+                  onPointerUp={handlePttPointerUp}
+                  onPointerCancel={handlePttPointerCancel}
+                  onClick={handleTapRecording}
+                  disabled={
+                    voiceUiState === 'processing' ||
+                    ((voiceUiState === 'idle' ||
+                      voiceUiState === 'review' ||
+                      voiceUiState === 'error') &&
+                      !voiceCanRecord)
+                  }
+                  aria-pressed={voiceUiState === 'recording'}
+                  aria-label={
+                    voiceMode === 'hold'
+                      ? '누르고 있는 동안 음성 녹음'
+                      : voiceUiState === 'recording'
+                        ? '음성 녹음 종료'
+                        : '음성 녹음 시작'
+                  }
+                  className={`min-h-16 w-full touch-none rounded-xl border px-4 text-sm font-black transition ${
+                    voiceUiState === 'recording'
+                      ? 'border-rose-400 bg-rose-500 text-white'
+                      : 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-50'
+                  }`}
+                >
+                  <span aria-hidden="true" className="mr-2">
+                    {voiceUiState === 'recording' ? '●' : '🎙'}
+                  </span>
+                  {VOICE_STATE_LABELS[voiceUiState]}
+                  {voiceUiState === 'recording' && (
+                    <span className="ml-2 font-mono tabular-nums">
+                      {String(Math.floor(voiceElapsedSeconds / 60)).padStart(2, '0')}:
+                      {String(voiceElapsedSeconds % 60).padStart(2, '0')} / 01:00
+                    </span>
+                  )}
+                </button>
+
+                <div aria-live="polite" className="text-[11px] text-slate-400">
+                  {voiceUiState === 'requesting_permission' ||
+                  voiceUiState === 'processing' ? (
+                    <span className="inline-flex items-center gap-2">
+                      <Spinner className="h-3.5 w-3.5" />
+                      {VOICE_STATE_LABELS[voiceUiState]}
+                    </span>
+                  ) : !voiceCanRecord && voiceUiState !== 'recording' ? (
+                    <span>
+                      번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.
+                    </span>
+                  ) : voiceMode === 'hold' ? (
+                    <span>버튼을 누른 채 말하고 손을 떼면 처리합니다.</span>
+                  ) : (
+                    <span>한 번 눌러 녹음을 시작하고 다시 눌러 종료합니다.</span>
+                  )}
+                </div>
+
+                {(voiceUiState === 'recording' ||
+                  voiceUiState === 'requesting_permission' ||
+                  voiceUiState === 'processing') && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => cancelVoiceActivity('idle')}
+                    className="h-9 w-full border-rose-500/40 text-xs font-bold text-rose-300"
+                  >
+                    음성 입력 취소
+                  </Button>
+                )}
+
+                {voiceError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300"
+                  >
+                    {voiceError}
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      기존 번호판 조회와 수기 입력은 계속 사용할 수 있습니다.
+                    </p>
+                  </div>
+                )}
+
+                {voicePreview && (
+                  <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-950/40 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="text-sm text-cyan-200">음성 초안 미리보기</strong>
+                      <span className="text-[10px] font-mono text-slate-500">
+                        v{voicePreview.meta.draftVersion} · {voicePreview.meta.schemaVersion}
+                      </span>
+                    </div>
+
+                    {voicePreview.draft.complaint && (
+                      <div className="text-xs">
+                        <span className="font-bold text-slate-400">고객 불편사항</span>
+                        <p className="mt-1 text-slate-200">{voicePreview.draft.complaint}</p>
+                      </div>
+                    )}
+                    {voicePreview.draft.mileageKmSpoken !== null && (
+                      <p className="text-xs text-slate-300">
+                        <span className="font-bold text-slate-400">음성 주행거리:</span>{' '}
+                        {voicePreview.draft.mileageKmSpoken.toLocaleString()} km
+                      </p>
+                    )}
+
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <span className="text-xs font-bold text-slate-400">작업 항목</span>
+                        <ul className="mt-1 space-y-1 text-xs text-slate-200">
+                          {voicePreview.draft.workItems.map((item, index) => {
+                            const needsReview = isVoiceFieldUncertain(
+                              `workItems.${index}`,
+                              item.confidence,
+                              voicePreview.draft.uncertainFields,
+                            );
+                            return (
+                              <li key={`work-${index}`}>
+                                {item.nameSpoken} × {item.quantity} ·{' '}
+                                {Math.round(item.confidence * 100)}%
+                                {needsReview && (
+                                  <span className="ml-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">
+                                    확인 필요
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
+                          {voicePreview.draft.workItems.length === 0 && (
+                            <li className="text-slate-500">없음</li>
+                          )}
+                        </ul>
+                      </div>
+                      <div>
+                        <span className="text-xs font-bold text-slate-400">부품</span>
+                        <ul className="mt-1 space-y-1 text-xs text-slate-200">
+                          {voicePreview.draft.parts.map((part, index) => {
+                            const needsReview = isVoiceFieldUncertain(
+                              `parts.${index}`,
+                              part.confidence,
+                              voicePreview.draft.uncertainFields,
+                            );
+                            return (
+                              <li key={`part-${index}`}>
+                                {part.nameSpoken} × {part.quantity}
+                                {part.unit ? ` ${part.unit}` : ''} ·{' '}
+                                {Math.round(part.confidence * 100)}%
+                                {needsReview && (
+                                  <span className="ml-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">
+                                    확인 필요
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
+                          {voicePreview.draft.parts.length === 0 && (
+                            <li className="text-slate-500">없음</li>
+                          )}
+                        </ul>
+                      </div>
+                    </div>
+
+                    {voicePreview.draft.inspectionNotes.length > 0 && (
+                      <div className="text-xs text-slate-300">
+                        <span className="font-bold text-slate-400">점검 메모</span>
+                        <ul className="mt-1 list-disc pl-4">
+                          {voicePreview.draft.inspectionNotes.map((note, index) => (
+                            <li key={`inspection-${index}`}>{note}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {voicePreview.draft.recommendedActions.length > 0 && (
+                      <div className="text-xs text-slate-300">
+                        <span className="font-bold text-slate-400">권장 작업</span>
+                        <ul className="mt-1 list-disc pl-4">
+                          {voicePreview.draft.recommendedActions.map((action, index) => (
+                            <li key={`action-${index}`}>{action}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {voicePreview.draft.uncertainFields.length > 0 && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                        <strong>확인 필요 항목</strong>
+                        <ul className="mt-1 list-disc pl-4">
+                          {voicePreview.draft.uncertainFields.map((field, index) => (
+                            <li key={`uncertain-${index}`}>
+                              {field.path}: {field.reason}
+                              {field.confidence !== null
+                                ? ` (${Math.round(field.confidence * 100)}%)`
+                                : ''}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {voiceApplyConfirm && (
+                      <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                        <p className="font-bold">
+                          현재 입력된 작업 항목을 음성 초안으로 교체하시겠습니까?
+                        </p>
+                        <p className="mt-1 text-[11px]">
+                          기존 메모는 보존하고 음성 초안 메모를 뒤에 추가합니다.
+                        </p>
+                        <div className="mt-3 flex gap-2">
+                          <Button
+                            type="button"
+                            onClick={commitVoiceDraftToForm}
+                            className="h-8 bg-amber-500 text-xs font-black text-slate-950"
+                          >
+                            교체하고 적용
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            onClick={() => setVoiceApplyConfirm(false)}
+                            className="h-8 text-xs"
+                          >
+                            돌아가기
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!voiceApplyConfirm && (
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <Button
+                          type="button"
+                          onClick={applyVoiceDraft}
+                          className="h-9 bg-cyan-500 text-xs font-black text-slate-950"
+                        >
+                          입력폼에 적용
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => {
+                            setVoicePreview(null);
+                            setVoiceUiState('idle');
+                            void startVoiceRecording();
+                          }}
+                          className="h-9 text-xs"
+                        >
+                          다시 녹음
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => {
+                            setVoicePreview(null);
+                            setVoiceApplyConfirm(false);
+                            setVoiceUiState('idle');
+                          }}
+                          className="h-9 text-xs text-rose-300"
+                        >
+                          초안 취소
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {appliedVoiceMeta && (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+                    <p className="font-bold">
+                      음성 초안이 입력폼에 적용되었습니다. 작업명·수량·가격을 확인한 뒤 저장하세요.
+                    </p>
+                    <p className="mt-1 text-[10px] font-mono text-slate-400">
+                      Draft v{appliedVoiceMeta.draftVersion} · schema {appliedVoiceMeta.schemaVersion}
+                    </p>
+                    {allAppliedVoicePricesAreZero && (
+                      <label className="mt-3 flex cursor-pointer items-start gap-2 text-xs text-amber-200">
+                        <input
+                          type="checkbox"
+                          checked={voiceZeroPriceConfirmed}
+                          onChange={(event) =>
+                            setVoiceZeroPriceConfirmed(event.target.checked)
+                          }
+                          className="mt-0.5 h-4 w-4"
+                        />
+                        <span>
+                          음성 항목의 단가와 금액이 모두 0원임을 확인했습니다.
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </section>
+
               {/* 기본 정비 정보: 일자, 지점, 유형 */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
@@ -868,7 +1598,10 @@ export function ManualOrderModal({
                   <label className="text-xs font-bold text-slate-400 block mb-1">정비 지점</label>
                   <select
                     value={shopId}
-                    onChange={(e) => setShopId(e.target.value)}
+                    onChange={(e) => {
+                      discardVoiceDraft();
+                      setShopId(e.target.value);
+                    }}
                     className={`w-full h-10 rounded-lg px-3 text-xs font-bold border ${
                       isEnterprise
                         ? 'border-slate-300 bg-white text-slate-900'
@@ -1086,11 +1819,12 @@ export function ManualOrderModal({
                   <label className="text-xs font-bold text-slate-400 block mb-1">
                     정비 메모 / 특이사항
                   </label>
-                  <Input
+                  <textarea
                     value={orderNotes}
                     onChange={(e) => setOrderNotes(e.target.value)}
                     placeholder="고객 요청사항 또는 정비 특이사항 메모"
-                    className="h-9 text-xs"
+                    rows={5}
+                    className="w-full resize-y rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
                   />
                 </div>
 
@@ -1129,7 +1863,7 @@ export function ManualOrderModal({
                 <Button
                   type="button"
                   variant="outline"
-                  onClick={() => setStep('lookup')}
+                  onClick={handleReturnToLookup}
                   disabled={submitting}
                   className="h-12 px-5 rounded-xl text-xs font-bold border-slate-700 hover:bg-slate-800 text-slate-300"
                 >
