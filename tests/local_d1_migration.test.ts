@@ -14,12 +14,14 @@ import {
   createApplyStateStore,
   executeApplyWorkflow,
   extractCheckExpressions,
+  formatLocalFailure,
   loadAndValidatePlan,
   parseSingleStatementRows,
   parseMode,
   validatePostVerifyRows,
   validatePreflightRows,
 } from '../migrate-local-d1.mjs';
+import { superviseProcess } from '../scripts/local-d1-process-supervisor.mjs';
 
 const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 const STATE_MANIFEST_DIGEST = 'a'.repeat(64);
@@ -459,5 +461,43 @@ describe('canonical local D1 migration tooling', () => {
     fixture.rows.find((row) => row.kind === 'schema' && row.b === 'voice_work_order_drafts')!.d =
       "create table voice_work_order_drafts (status text check (((STATUS in ('review', 'consumed', 'expired', 'discarded')))), draft_version integer check (((DRAFT_VERSION >= 1))))";
     expect(validatePostVerifyRows(fixture.rows, fixture.contract)).toBe(true);
+  });
+});
+
+describe('H2.2 local diagnostic output boundary', () => {
+  async function baselineFailure() {
+    return superviseProcess({ executable: 'unused', args: [], cwd: REPOSITORY_ROOT,
+      mode: 'query', timeoutMs: 500, parseResult: undefined,
+      spawnImplementation() { throw new Error('test must not spawn'); },
+      observer: { snapshot: async () => [] } }).catch((error: unknown) => error);
+  }
+
+  it('emits one strict JSON object only for a local preflight failure', async () => {
+    const failure = formatLocalFailure(['--preflight'], await baselineFailure());
+    expect(failure.code).toBe('QUERY_RESULT_INVALID');
+    const diagnostic = JSON.parse(failure.diagnostic!);
+    expect(Array.isArray(diagnostic)).toBe(false);
+    expect(diagnostic).toMatchObject({
+      stage: 'BASELINE_SNAPSHOT', reason: 'SNAPSHOT_INVALID', directSpawnAttempted: false,
+    });
+    expect(failure.diagnostic).not.toContain(REPOSITORY_ROOT);
+    expect(failure.diagnostic).not.toContain('test must not spawn');
+  });
+
+  it.each([[], ['--dry-run'], ['--verify'], ['--apply', '--confirm-local-only'],
+    ['--preflight', '--remote'], ['--preflight', '--apply']].map((argv) => ({ argv })))(
+    'does not expose details outside valid local preflight %#', async ({ argv }) => {
+      const failure = formatLocalFailure(argv, await baselineFailure());
+      expect(failure).toEqual({ code: 'QUERY_RESULT_INVALID' });
+    },
+  );
+
+  it('never serializes raw errors, causes, paths or arbitrary objects', () => {
+    const error = new Error('private-path private-output', { cause: new Error('private-secret') });
+    expect(formatLocalFailure(['--preflight'], error)).toEqual({
+      code: 'MIGRATION_MANIFEST_INVALID',
+    });
+    expect(formatLocalFailure(['--preflight'], { code: 'private', diagnostic: { pid: 93001 } }))
+      .toEqual({ code: 'MIGRATION_MANIFEST_INVALID' });
   });
 });

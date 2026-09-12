@@ -8,6 +8,8 @@ import {
   LocalD1ProcessError,
   assertLocalWranglerArgs,
   createRestrictedEnvironment,
+  getLifecycleDiagnostic,
+  serializeLifecycleDiagnostic,
   superviseProcess,
 } from './scripts/local-d1-process-supervisor.mjs';
 
@@ -846,6 +848,20 @@ export async function run(argv = process.argv.slice(2)) {
   }
 }
 
+export function formatLocalFailure(argv, error) {
+  const code = error instanceof LocalD1ProcessError && Object.values(ERROR_CODES).includes(error.code)
+    ? error.code : ERROR_CODES.MIGRATION_MANIFEST_INVALID;
+  let mode;
+  try { mode = parseMode(argv); } catch { return { code }; }
+  const diagnostic = getLifecycleDiagnostic(error);
+  // Exactly one sanitized JSON object on stdout, only for local preflight failure.
+  // The existing stable public code remains the sole stderr line.
+  if (mode === 'preflight' && diagnostic) {
+    return { code, diagnostic: serializeLifecycleDiagnostic(diagnostic) };
+  }
+  return { code };
+}
+
 const isMain = process.argv[1]
   ? pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
   : false;
@@ -853,11 +869,9 @@ if (isMain) {
   try {
     await run();
   } catch (error) {
-    console.error(
-      error instanceof LocalD1ProcessError
-        ? error.code
-        : ERROR_CODES.MIGRATION_MANIFEST_INVALID,
-    );
+    const failure = formatLocalFailure(process.argv.slice(2), error);
+    if (failure.diagnostic !== undefined) console.log(failure.diagnostic);
+    console.error(failure.code);
     process.exitCode = 1;
   }
 }

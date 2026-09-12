@@ -4,15 +4,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   ERROR_CODES,
+  DIAGNOSTIC_STAGES,
+  DIAGNOSTIC_REASONS,
+  createLifecycleDiagnostic,
+  getLifecycleDiagnostic,
+  serializeLifecycleDiagnostic,
   LIFECYCLE,
   assertLocalWranglerArgs,
   cleanupOwnedInvocation,
   createDirectChildLifecycle,
   createIdentityRegistry,
+  chooseCleanup,
   createRestrictedEnvironment,
   runBoundedPowerShellJson,
   superviseProcess,
@@ -623,5 +629,628 @@ describe('local D1 async process supervisor security', () => {
     lifecycle.dispose();
     expect(child.listenerCount('close')).toBe(0);
     expect(child.listenerCount('error')).toBe(0);
+  });
+});
+
+describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () => {
+  const syntheticPid = 93001;
+  type ProcessRow = ReturnType<typeof row>;
+  function scenario(options: {
+    output?: string;
+    snapshot?: (call: number, root: ProcessRow, deadlineAt: number,
+      diagnostic: Parameters<typeof runBoundedPowerShellJson>[5],
+      firstObserved: Parameters<typeof runBoundedPowerShellJson>[6], snapshotStage: string) =>
+      ProcessRow[] | Promise<ProcessRow[]>;
+    finish?: (child: ChildProcess, stdout: PassThrough, stderr: PassThrough) => void;
+    timeoutMs?: number;
+  } = {}) {
+    const child = new EventEmitter() as ChildProcess;
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let kills = 0;
+    let snapshots = 0;
+    Object.assign(child, { pid: syntheticPid, stdout, stderr, kill() {
+      kills += 1; stdout.end(); stderr.end(); child.emit('exit', 1, null);
+      child.emit('close', 1, null); return true;
+    } });
+    const root = row(syntheticPid, process.pid, 'synthetic-root');
+    const execution = superviseProcess({
+      executable: 'unused-test-executable', args: [], cwd: path.resolve('.'),
+      mode: 'query', timeoutMs: options.timeoutMs ?? 500,
+      parseResult: (value: string) => JSON.parse(value),
+      spawnImplementation: (() => child) as typeof spawn,
+      observer: { snapshot(deadlineAt, diagnostic, firstObserved, snapshotStage) {
+        snapshots += 1;
+        if (snapshots === 2) {
+          queueMicrotask(() => {
+            if (options.finish) options.finish(child, stdout, stderr);
+            else { stdout.end(options.output ?? '{}'); stderr.end();
+              child.emit('exit', 0, null); child.emit('close', 0, null); }
+          });
+        }
+        if (options.snapshot) {
+          const result = options.snapshot(snapshots, root, deadlineAt, diagnostic,
+            firstObserved, snapshotStage);
+          return result instanceof Promise ? result : Promise.resolve(result);
+        }
+        return Promise.resolve(snapshots === 2 ? [selfRow(), root] : [selfRow()]);
+      } },
+    }).catch((error: unknown) => error);
+    return { execution, child, stdout, stderr, kills: () => kills };
+  }
+
+  async function helperFailure(nonzero: boolean) {
+    const helper = fakeHelper({ close: false });
+    const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+      Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
+    helper.stdout.end(nonzero ? '' : 'not-json');
+    helper.stderr.end();
+    helper.child.emit('exit', nonzero ? 1 : 0, null);
+    helper.child.emit('close', nonzero ? 1 : 0, null);
+    return { error: await result, helper };
+  }
+
+  it('distinguishes closed helper nonzero from invalid JSON without any stop request', async () => {
+    const nonzero = await helperFailure(true);
+    const invalid = await helperFailure(false);
+    expect(getLifecycleDiagnostic(nonzero.error)).toMatchObject({
+      stage: 'BASELINE_SNAPSHOT', reason: 'SNAPSHOT_HELPER_NONZERO_EXIT',
+      deadlineExceeded: false, directSpawnAttempted: false,
+    });
+    expect(getLifecycleDiagnostic(invalid.error)).toMatchObject({ reason: 'SNAPSHOT_INVALID' });
+    expect(nonzero.error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+    expect(invalid.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID });
+    expect(nonzero.helper.signals).toEqual([]);
+    expect(invalid.helper.signals).toEqual([]);
+  });
+
+  it('preserves a real helper failure through baseline without attempting the direct spawn', async () => {
+    const { error } = await helperFailure(true);
+    const spawnImplementation = vi.fn();
+    const result = await superviseProcess({ executable: 'unused', args: [], cwd: path.resolve('.'),
+      mode: 'query', timeoutMs: 500, spawnImplementation, parseResult: undefined,
+      observer: { snapshot: async () => { throw error; } } }).catch((failure: unknown) => failure);
+    expect(getLifecycleDiagnostic(result)).toMatchObject({
+      stage: 'BASELINE_SNAPSHOT', reason: 'SNAPSHOT_HELPER_NONZERO_EXIT', directSpawnAttempted: false,
+    });
+    expect(spawnImplementation).not.toHaveBeenCalled();
+  });
+
+  it('reports a root that closed before its initial identity snapshot', async () => {
+    const test = scenario({ snapshot: () => [selfRow()] });
+    const error = await test.execution;
+    expect(error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'IDENTITY_REGISTRATION', reason: 'ROOT_IDENTITY_NOT_OBSERVED',
+      directSpawnAttempted: true, directHandleOwned: true,
+      exitObserved: true, closeObserved: true, originalErrorMasked: false,
+    });
+    expect(test.kills()).toBe(0);
+  });
+
+  it.each(['node.exe', 'powershell.exe', 'pwsh.exe', 'cmd.exe'])(
+    'diagnoses a transient new process family without exposing its identity (%s)', async (processName) => {
+      const test = scenario({ snapshot: (call, root) => call === 2 ? [selfRow(), root] :
+        call === 3 ? [selfRow(), row(93002, 1, 'private-start', { processName })] : [selfRow()] });
+      const error = await test.execution;
+      expect(error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+      const diagnostic = getLifecycleDiagnostic(error);
+      expect(diagnostic).toMatchObject({
+        stage: 'FINAL_SNAPSHOT', reason: 'NEW_PROCESS_FAMILY_OBSERVED',
+        newRelevantProcessCount: 1, originalErrorMasked: false, deadlineExceeded: false,
+      });
+      const serialized = serializeLifecycleDiagnostic(diagnostic);
+      expect(serialized).not.toContain(processName);
+      expect(serialized).not.toContain('93002');
+      expect(serialized).not.toContain('private-start');
+      expect(test.kills()).toBe(0);
+    },
+  );
+
+  it('diagnoses a marker match independently of process family', async () => {
+    const test = scenario({ snapshot: (call, root) => call === 2 ? [selfRow(), root] :
+      call === 3 ? [selfRow(), row(93002, 1, 'private', {
+        processName: 'unrelated.exe', repositoryMatch: true,
+      })] : [selfRow()] });
+    expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({
+      stage: 'FINAL_SNAPSHOT', reason: 'NEW_MARKED_PROCESS_OBSERVED', newRelevantProcessCount: 1,
+    });
+    expect(test.kills()).toBe(0);
+  });
+
+  it('preserves RESULT_VALIDATION when a later cleanup snapshot fails', async () => {
+    const test = scenario({ output: 'not-json', snapshot: (call, root) => {
+      if (call === 4) throw new Error('private adapter output');
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    const error = await test.execution;
+    expect(error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'RESULT_VALIDATION', cleanupStage: 'CLEANUP_IDENTITY_SNAPSHOT',
+      cleanupReason: 'SNAPSHOT_FAILED', originalErrorMasked: true, closeObserved: true,
+    });
+    expect(serializeLifecycleDiagnostic(getLifecycleDiagnostic(error))).not.toContain('private');
+  });
+
+  it('keeps the first direct stream error when the initial snapshot subsequently fails', async () => {
+    const test = scenario({ snapshot: (call, root) => {
+      if (call === 2) {
+        test.stdout.emit('error', new Error('private direct stream detail'));
+        throw new Error('private later snapshot detail');
+      }
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    const error = await test.execution;
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'DIRECT_LIFECYCLE', reason: 'DIRECT_CHILD_STREAM_ERROR',
+      directSpawnAttempted: true, originalErrorMasked: false,
+    });
+    expect(serializeLifecycleDiagnostic(getLifecycleDiagnostic(error))).not.toContain('private');
+  });
+
+  it('keeps an initial snapshot helper stream failure ahead of a later direct child error', async () => {
+    let helper: ReturnType<typeof fakeHelper> | undefined;
+    const test = scenario({ finish() {}, snapshot: async (call, root, deadlineAt, diagnostic,
+      firstObserved, snapshotStage) => {
+      if (call === 2) {
+        helper = fakeHelper({ closeDelay: 30 });
+        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+          deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+          firstObserved, snapshotStage);
+        helper.stdout.emit('error', new Error('private helper first'));
+        setTimeout(() => test.child.emit('error', new Error('private direct later')), 5);
+        await result;
+      }
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    const error = await test.execution;
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'INITIAL_SNAPSHOT', reason: 'SNAPSHOT_FAILED', directSpawnAttempted: true,
+    });
+    expect(getLifecycleDiagnostic(error)).not.toMatchObject({ reason: 'DIRECT_CHILD_PROCESS_ERROR' });
+    expect(helper?.signals).toEqual(['SIGTERM']);
+  });
+
+  it('records snapshot rejection settlement before a later direct error reaches the outer catch', async () => {
+    const test = scenario({ finish() {}, snapshot: (call, root) => {
+      if (call === 2) {
+        return new Promise<ProcessRow[]>((_, reject) => queueMicrotask(() => {
+          reject(new Error('private snapshot first'));
+          queueMicrotask(() => test.child.emit('error', new Error('private direct later')));
+        }));
+      }
+      return [selfRow(), root];
+    } });
+    const error = await test.execution;
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'INITIAL_SNAPSHOT', reason: 'SNAPSHOT_FAILED',
+    });
+    expect(serializeLifecycleDiagnostic(getLifecycleDiagnostic(error))).not.toContain('private');
+  });
+
+  it('keeps the first direct process error when root identity is not observed', async () => {
+    const test = scenario({ finish() {}, snapshot: (call) => {
+      if (call === 2) {
+        test.child.emit('error', new Error('private direct process detail'));
+        test.stdout.end(); test.stderr.end();
+        test.child.emit('exit', 1, null); test.child.emit('close', 1, null);
+      }
+      return [selfRow()];
+    } });
+    const error = await test.execution;
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'DIRECT_LIFECYCLE', reason: 'DIRECT_CHILD_PROCESS_ERROR',
+      closeObserved: true, originalErrorMasked: false,
+    });
+  });
+
+  it('does not let consecutive terminal errors overwrite the first direct observation', async () => {
+    const test = scenario({ finish() {}, snapshot: (call, root) => {
+      if (call === 2) {
+        test.stdout.emit('error', new Error('private first stream'));
+        test.stderr.emit('error', new Error('private second stream'));
+        test.child.emit('error', new Error('private later process'));
+        test.stdout.end(); test.stderr.end();
+        test.child.emit('exit', 1, null); test.child.emit('close', 1, null);
+      }
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({
+      stage: 'DIRECT_LIFECYCLE', reason: 'DIRECT_CHILD_STREAM_ERROR',
+      closeObserved: true,
+    });
+  });
+
+  it('attributes a closed cleanup snapshot helper stream failure without changing direct lifecycle facts', async () => {
+    let helper: ReturnType<typeof fakeHelper> | undefined;
+    const test = scenario({ output: 'not-json', snapshot: async (call, root, deadlineAt, diagnostic) => {
+      if (call === 4) {
+        helper = fakeHelper();
+        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+          deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
+        queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
+        await result;
+      }
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    const error = await test.execution;
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'RESULT_VALIDATION', cleanupStage: 'CLEANUP_IDENTITY_SNAPSHOT',
+      cleanupReason: 'SNAPSHOT_FAILED', originalErrorMasked: true,
+      closeObserved: true, stdoutEnded: true, stderrEnded: true,
+    });
+    expect(helper?.signals).toEqual(['SIGTERM']);
+  });
+
+  it('prefers nested helper close uncertainty over the helper stream failure', async () => {
+    vi.useFakeTimers();
+    try {
+      let helper: ReturnType<typeof fakeHelper> | undefined;
+      const test = scenario({ output: 'not-json', timeoutMs: 120,
+        snapshot: async (call, root, deadlineAt, diagnostic) => {
+          if (call === 4) {
+            helper = fakeHelper({ close: false });
+            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+              deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
+            queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
+            await result;
+          }
+          return call === 2 ? [selfRow(), root] : [selfRow()];
+        } });
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(121);
+      const error = await test.execution;
+      expect(getLifecycleDiagnostic(error)).toMatchObject({
+        stage: 'RESULT_VALIDATION', cleanupStage: 'CLEANUP_CLOSE',
+        cleanupReason: 'SNAPSHOT_HELPER_CLOSE_UNOBSERVED', originalErrorMasked: true,
+        closeObserved: true, stdoutEnded: true, stderrEnded: true,
+      });
+      expect(helper?.signals).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves initial snapshot helper close uncertainty through recorder primary selection', async () => {
+    vi.useFakeTimers();
+    try {
+      let helper: ReturnType<typeof fakeHelper> | undefined;
+      const test = scenario({ timeoutMs: 150,
+        snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
+          if (call === 2) {
+            helper = fakeHelper({ close: false });
+            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+              deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+              firstObserved, snapshotStage);
+            helper.stdout.emit('error', new Error('private initial helper stream'));
+            await result;
+          }
+          return call === 2 ? [selfRow(), root] : [selfRow()];
+        } });
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(151);
+      const error = await test.execution;
+      expect(error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+      expect(getLifecycleDiagnostic(error)).toMatchObject({
+        stage: 'INITIAL_SNAPSHOT', reason: 'SNAPSHOT_FAILED',
+        cleanupStage: 'CLEANUP_CLOSE', cleanupReason: 'SNAPSHOT_HELPER_CLOSE_UNOBSERVED',
+        originalErrorMasked: true, closeObserved: true, stdoutEnded: true, stderrEnded: true,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves final snapshot helper close uncertainty through recorder primary selection', async () => {
+    vi.useFakeTimers();
+    try {
+      let helper: ReturnType<typeof fakeHelper> | undefined;
+      const test = scenario({ timeoutMs: 150,
+        snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
+          if (call === 3) {
+            helper = fakeHelper({ close: false });
+            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+              deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+              firstObserved, snapshotStage);
+            helper.stdout.emit('error', new Error('private final helper stream'));
+            await result;
+          }
+          return call === 2 ? [selfRow(), root] : [selfRow()];
+        } });
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(151);
+      const error = await test.execution;
+      expect(error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+      expect(getLifecycleDiagnostic(error)).toMatchObject({
+        stage: 'FINAL_SNAPSHOT', reason: 'SNAPSHOT_FAILED',
+        cleanupStage: 'CLEANUP_CLOSE', cleanupReason: 'SNAPSHOT_HELPER_CLOSE_UNOBSERVED',
+        originalErrorMasked: true, closeObserved: true, stdoutEnded: true, stderrEnded: true,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a normally closed helper stream failure as an ordinary query failure', async () => {
+    let helper: ReturnType<typeof fakeHelper> | undefined;
+    const test = scenario({ snapshot: async (call, root, deadlineAt, diagnostic,
+      firstObserved, snapshotStage) => {
+      if (call === 2) {
+        helper = fakeHelper();
+        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+          deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+          firstObserved, snapshotStage);
+        helper.stdout.emit('error', new Error('private closed helper stream'));
+        await result;
+      }
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    const error = await test.execution;
+    expect(error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID });
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'INITIAL_SNAPSHOT', reason: 'SNAPSHOT_FAILED', originalErrorMasked: false,
+    });
+    expect(getLifecycleDiagnostic(error)).not.toHaveProperty('cleanupReason');
+    expect(helper?.signals).toEqual(['SIGTERM']);
+  });
+
+  it('keeps invalid JSON public code when subsequent cleanup is certain', async () => {
+    const error = await scenario({ output: 'not-json' }).execution;
+    expect(error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID });
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'RESULT_VALIDATION', originalErrorMasked: false, closeObserved: true,
+    });
+    expect(getLifecycleDiagnostic(error)).not.toHaveProperty('reason');
+  });
+
+  it.each([
+    ['SNAPSHOT_INVALID', 'BASELINE_SNAPSHOT', 1, false],
+    ['SNAPSHOT_INVALID', 'INITIAL_SNAPSHOT', 2, false],
+    ['SNAPSHOT_FAILED', 'BASELINE_SNAPSHOT', 1, true],
+    ['SNAPSHOT_FAILED', 'INITIAL_SNAPSHOT', 2, true],
+    ['SNAPSHOT_INVALID', 'FINAL_SNAPSHOT', 3, false],
+  ] as const)('diagnoses %s in %s', async (reason, stage, failCall, throws) => {
+    const test = scenario({ snapshot: (call, root) => {
+      if (call === failCall) {
+        if (throws) throw new Error('private adapter');
+        return [];
+      }
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({ stage, reason });
+  });
+
+  it('reports owned descendants without signalling them', async () => {
+    const descendant = row(93002, syntheticPid, 'owned');
+    const test = scenario({ snapshot: (call, root) => call === 1 ? [selfRow()] :
+      call === 2 ? [selfRow(), root, descendant] : [selfRow(), descendant] });
+    expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({
+      reason: 'OWNED_DESCENDANT_REMAINING', remainingOwnedDescendantCount: 1,
+    });
+    expect(test.kills()).toBe(0);
+  });
+
+  it('reports uncertain ownership with a vanished parent', async () => {
+    const test = scenario({ snapshot: (call, root) => call === 1 ? [selfRow()] :
+      call === 2 ? [selfRow(), root] : [selfRow(), row(93002, syntheticPid, 'late')] });
+    expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({
+      reason: 'DESCENDANT_OWNERSHIP_UNCERTAIN', uncertainDescendantCount: 1,
+    });
+    expect(test.kills()).toBe(0);
+  });
+
+  it('reports changed root identity during cleanup without signalling it', async () => {
+    const test = scenario({ output: 'not-json', snapshot: (call, root) =>
+      call === 2 ? [selfRow(), root] :
+        call >= 4 ? [selfRow(), row(syntheticPid, process.pid, 'changed')] : [selfRow()] });
+    expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({
+      stage: 'RESULT_VALIDATION', cleanupReason: 'ROOT_IDENTITY_CHANGED', originalErrorMasked: true,
+    });
+    expect(test.kills()).toBe(0);
+  });
+
+  it.each(['stdout', 'stderr'] as const)('distinguishes a delayed %s end from actual close', async (streamName) => {
+    vi.useFakeTimers();
+    try {
+      const test = scenario({ timeoutMs: 90, finish(child, stdout, stderr) {
+        stdout.write('{}');
+        if (streamName === 'stdout') stderr.end(); else stdout.end();
+        child.emit('exit', 0, null);
+        child.emit('close', 0, null);
+      } });
+      await vi.advanceTimersByTimeAsync(61);
+      const error = await test.execution;
+      expect(getLifecycleDiagnostic(error)).toMatchObject({
+        stage: 'DIRECT_LIFECYCLE', reason: 'DIRECT_CHILD_STREAMS_OPEN',
+        closeObserved: true, originalErrorMasked: false,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      test.stdout.end(); test.stderr.end();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('distinguishes actual close absence and exhausted cleanup deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const test = scenario({ timeoutMs: 90, finish(child, stdout, stderr) {
+        stdout.end('{}'); stderr.end(); child.emit('exit', 0, null);
+      } });
+      await vi.advanceTimersByTimeAsync(91);
+      expect(getLifecycleDiagnostic(await test.execution)).toMatchObject({
+        reason: 'DIRECT_CHILD_CLOSE_UNOBSERVED', closeObserved: false,
+        originalErrorMasked: true, deadlineExceeded: true,
+      });
+      expect(test.kills()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(test.child.listenerCount('close')).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('diagnoses cleanup snapshot deadline exhaustion', async () => {
+    vi.useFakeTimers();
+    try {
+      const child = new EventEmitter() as ChildProcess;
+      const kill = vi.fn();
+      Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), kill });
+      const lifecycle = createDirectChildLifecycle(child);
+      child.emit('exit', 0, null); child.emit('close', 0, null);
+      const registry = createIdentityRegistry({ rootPid: syntheticPid, snapshot: [row(syntheticPid, 1)] });
+      const result = cleanupOwnedInvocation({ child, childLifecycle: lifecycle, registry,
+        baseline: [selfRow()], deadlineAt: Date.now() - 1,
+        observer: { snapshot: vi.fn() } }).catch((error: unknown) => error);
+      expect(getLifecycleDiagnostic(await result)).toMatchObject({
+        reason: 'CLEANUP_DEADLINE_EXCEEDED', deadlineExceeded: true,
+      });
+      expect(kill).not.toHaveBeenCalled();
+      lifecycle.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    { stage: 'unknown' }, { stage: 'DIRECT_SPAWN', reason: 'unknown' },
+    { stage: 'DIRECT_SPAWN', cleanupStage: 'unknown' },
+    { stage: 'DIRECT_SPAWN', cleanupReason: 'unknown' },
+    { stage: 'DIRECT_SPAWN', exitObserved: 1 },
+    { stage: 'DIRECT_SPAWN', newRelevantProcessCount: -1 },
+    { stage: 'DIRECT_SPAWN', elapsedMs: NaN },
+    { stage: 'DIRECT_SPAWN', elapsedMs: Infinity },
+    { stage: 'DIRECT_SPAWN', elapsedMs: 0.5 },
+    { stage: 'DIRECT_SPAWN', pid: 93001 },
+    { stage: 'DIRECT_SPAWN', path: 'C:/Users/private' },
+    { stage: 'DIRECT_SPAWN', sql: 'SELECT private' },
+    { stage: 'DIRECT_SPAWN', key: 'sk-' + 'fake-sensitive-test-only' },
+    { stage: 'DIRECT_SPAWN', stdout: 'private output', stderr: 'private error' },
+    { stage: 'DIRECT_SPAWN', stack: 'private stack', cause: new Error('private cause') },
+    { stage: 'DIRECT_SPAWN', unknown: undefined },
+  ])('rejects invalid diagnostic fields without returning their values %#', (input) => {
+    expect(() => serializeLifecycleDiagnostic(input)).toThrow('Local D1 process failed');
+    try { serializeLifecycleDiagnostic(input); } catch (error) {
+      expect(JSON.stringify(error)).not.toContain('private');
+      expect(JSON.stringify(error)).not.toContain('93001');
+    }
+  });
+
+  it('rejects getters and raw Error objects without invoking arbitrary serialization', () => {
+    let reads = 0;
+    const input = { get stage() { reads += 1; return 'DIRECT_SPAWN'; } };
+    expect(() => serializeLifecycleDiagnostic(input)).toThrow();
+    expect(reads).toBe(0);
+    expect(() => serializeLifecycleDiagnostic(new Error('private'))).toThrow();
+  });
+
+
+  it('preserves helper stream failure and distinguishes a missing helper close at deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const helper = fakeHelper({ close: false });
+      const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+        Date.now() + 120, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
+      helper.stdout.emit('error', new Error('private stream'));
+      await vi.advanceTimersByTimeAsync(121);
+      const error = await result;
+      expect(error).toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+      expect(getLifecycleDiagnostic(error)).toMatchObject({
+        stage: 'BASELINE_SNAPSHOT', reason: 'SNAPSHOT_FAILED', directSpawnAttempted: false,
+        cleanupReason: 'SNAPSHOT_HELPER_CLOSE_UNOBSERVED',
+        originalErrorMasked: true, deadlineExceeded: true,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(helper.child.listenerCount('close')).toBe(0);
+      expect(helper.stdout.listenerCount('data')).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the first same-priority helper failure when another helper error follows', async () => {
+    const helper = fakeHelper();
+    const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+      Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
+    helper.stdout.emit('error', new Error('private first helper stream'));
+    helper.child.emit('error', new Error('private later helper process'));
+    const error = await result;
+    expect(getLifecycleDiagnostic(error)).toMatchObject({
+      stage: 'BASELINE_SNAPSHOT', reason: 'SNAPSHOT_FAILED', directSpawnAttempted: false,
+      originalErrorMasked: false,
+    });
+    expect(serializeLifecycleDiagnostic(getLifecycleDiagnostic(error))).not.toContain('private');
+  });
+
+  it('applies cleanup priority and first-observed ties through the production selector', () => {
+    const lowA = { stage: 'CLEANUP_IDENTITY_SNAPSHOT', reason: 'SNAPSHOT_FAILED' };
+    const lowB = { stage: 'CLEANUP_FINAL_SNAPSHOT', reason: 'SNAPSHOT_INVALID' };
+    const high = { stage: 'CLEANUP_CLOSE', reason: 'SNAPSHOT_HELPER_CLOSE_UNOBSERVED' };
+    expect(chooseCleanup(lowA, lowB)).toBe(lowA);
+    expect(chooseCleanup(lowA, high)).toBe(high);
+    expect(chooseCleanup(high, lowB)).toBe(high);
+  });
+
+  it('isolates first-observed failure state between supervisor invocations', async () => {
+    const helperFirst = scenario({ finish() {}, snapshot: (call, root) => {
+      if (call === 2) throw new Error('private first invocation');
+      return [selfRow(), root];
+    } });
+    const directFirst = scenario({ snapshot: (call, root) => {
+      if (call === 2) directFirst.stdout.emit('error', new Error('private second invocation'));
+      return call === 2 ? [selfRow(), root] : [selfRow()];
+    } });
+    const [firstError, secondError] = await Promise.all([helperFirst.execution, directFirst.execution]);
+    expect(getLifecycleDiagnostic(firstError)).toMatchObject({
+      stage: 'INITIAL_SNAPSHOT', reason: 'SNAPSHOT_FAILED',
+    });
+    expect(getLifecycleDiagnostic(secondError)).toMatchObject({
+      stage: 'DIRECT_LIFECYCLE', reason: 'DIRECT_CHILD_STREAM_ERROR',
+    });
+  });
+
+  it('diagnoses helper spawn failure without exposing the thrown error', async () => {
+    const error = await runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+      Date.now() + 500, (() => { throw new Error('private spawn'); }) as typeof spawn)
+      .catch((failure: unknown) => failure);
+    expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_SPAWN_FAILED' });
+    expect(serializeLifecycleDiagnostic(getLifecycleDiagnostic(error))).not.toContain('private');
+  });
+
+  it('diagnoses unavailable helper without attempting any executable fallback', async () => {
+    const spawnImplementation = vi.fn();
+    const error = await runBoundedPowerShellJson('unused', [], {}, Date.now() + 500,
+      spawnImplementation).catch((failure: unknown) => failure);
+    expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_UNAVAILABLE' });
+    expect(spawnImplementation).not.toHaveBeenCalled();
+  });
+
+  it('diagnoses invalid helper deadline before spawn', async () => {
+    const spawnImplementation = vi.fn();
+    const error = await runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+      NaN, spawnImplementation).catch((failure: unknown) => failure);
+    expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_DEADLINE_INVALID' });
+    expect(spawnImplementation).not.toHaveBeenCalled();
+  });
+  it('omits optional undefined fields and fixes enum and schema cardinality', () => {
+    const record = createLifecycleDiagnostic({ stage: 'RESULT_VALIDATION', reason: undefined,
+      directSpawnAttempted: true, originalErrorMasked: false, elapsedMs: 0 });
+    expect(JSON.parse(serializeLifecycleDiagnostic(record))).toEqual({
+      stage: 'RESULT_VALIDATION', directSpawnAttempted: true, originalErrorMasked: false, elapsedMs: 0,
+    });
+    expect(Object.isFrozen(record)).toBe(true);
+    expect(DIAGNOSTIC_STAGES).toHaveLength(10);
+    expect(DIAGNOSTIC_REASONS).toHaveLength(26);
+  });
+
+  it('keeps synthetic failures handled and removes invocation listeners and timers', async () => {
+    const unhandled: unknown[] = [];
+    const listener = (value: unknown) => unhandled.push(value);
+    process.on('unhandledRejection', listener);
+    try {
+      const test = scenario({ output: 'not-json' });
+      await test.execution;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+      for (const emitter of [test.child, test.stdout, test.stderr]) {
+        expect(emitter.listenerCount('data')).toBe(0);
+        expect(emitter.listenerCount('end')).toBe(0);
+        expect(emitter.listenerCount('close')).toBe(0);
+      }
+      expect(test.kills()).toBe(0);
+    } finally { process.off('unhandledRejection', listener); }
   });
 });
