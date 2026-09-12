@@ -23,6 +23,23 @@ export const dynamic = 'force-dynamic';
 
 const MAX_MONEY_AMOUNT = 100_000_000;
 const MAX_ITEM_QUANTITY = 999;
+const ORDER_CHILD_QUERY_CHUNK_SIZE = 75;
+
+interface OrderItemRow {
+  service_order_id: string;
+  normalized_name: string | null;
+  quantity: number;
+  unit_price: number;
+  amount: number;
+}
+
+interface OrderPaymentRow {
+  service_order_id: string;
+  method: string;
+  amount: number;
+  paid_at: number | null;
+  note: string | null;
+}
 
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest(
@@ -107,6 +124,72 @@ export async function GET(request: Request) {
         plate_encrypted: string | null;
       }>();
 
+    const itemsByOrderId = new Map<string, Omit<OrderItemRow, 'service_order_id'>[]>();
+    const paymentsByOrderId = new Map<
+      string,
+      Omit<OrderPaymentRow, 'service_order_id'>[]
+    >();
+    const orderIds = rows.results.map((row) => row.id);
+
+    for (
+      let offset = 0;
+      offset < orderIds.length;
+      offset += ORDER_CHILD_QUERY_CHUNK_SIZE
+    ) {
+      const orderIdChunk = orderIds.slice(
+        offset,
+        offset + ORDER_CHILD_QUERY_CHUNK_SIZE,
+      );
+      const orderPlaceholders = orderIdChunk.map(() => '?').join(',');
+
+      const itemRows = await runtime.DB.prepare(
+        `SELECT si.service_order_id, si.normalized_name, si.quantity,
+                si.unit_price, si.amount
+           FROM service_items si
+           JOIN service_orders so
+             ON so.id = si.service_order_id
+            AND so.organization_id = si.organization_id
+            AND so.shop_id = si.shop_id
+          WHERE si.organization_id = ?
+            AND si.shop_id IN (${shopPlaceholders})
+            AND si.service_order_id IN (${orderPlaceholders})`,
+      )
+        .bind(ORGANIZATION_ID, ...targetShops, ...orderIdChunk)
+        .all<OrderItemRow>();
+
+      for (const { service_order_id: orderId, ...item } of itemRows.results) {
+        const items = itemsByOrderId.get(orderId);
+        if (items) {
+          items.push(item);
+        } else {
+          itemsByOrderId.set(orderId, [item]);
+        }
+      }
+
+      const paymentRows = await runtime.DB.prepare(
+        `SELECT p.service_order_id, p.method, p.amount, p.paid_at, p.note
+           FROM payments p
+           JOIN service_orders so
+             ON so.id = p.service_order_id
+            AND so.organization_id = p.organization_id
+            AND so.shop_id = p.shop_id
+          WHERE p.organization_id = ?
+            AND p.shop_id IN (${shopPlaceholders})
+            AND p.service_order_id IN (${orderPlaceholders})`,
+      )
+        .bind(ORGANIZATION_ID, ...targetShops, ...orderIdChunk)
+        .all<OrderPaymentRow>();
+
+      for (const { service_order_id: orderId, ...payment } of paymentRows.results) {
+        const payments = paymentsByOrderId.get(orderId);
+        if (payments) {
+          payments.push(payment);
+        } else {
+          paymentsByOrderId.set(orderId, [payment]);
+        }
+      }
+    }
+
     const orders = await Promise.all(
       rows.results.map(async (row) => {
         let customerName = row.customer_name || '고객 미확인';
@@ -135,33 +218,6 @@ export async function GET(request: Request) {
           plate = maskPlate(plate);
         }
 
-        // 해당 정비의 작업 항목 및 결제 내역 조회
-        const items = await runtime.DB.prepare(
-          `SELECT normalized_name, quantity, unit_price, amount
-             FROM service_items
-            WHERE service_order_id = ?1`,
-        )
-          .bind(row.id)
-          .all<{
-            normalized_name: string | null;
-            quantity: number;
-            unit_price: number;
-            amount: number;
-          }>();
-
-        const payments = await runtime.DB.prepare(
-          `SELECT method, amount, paid_at, note
-             FROM payments
-            WHERE service_order_id = ?1`,
-        )
-          .bind(row.id)
-          .all<{
-            method: string;
-            amount: number;
-            paid_at: number | null;
-            note: string | null;
-          }>();
-
         return {
           id: row.id,
           shopId: row.shop_id,
@@ -175,8 +231,8 @@ export async function GET(request: Request) {
           vehicleModel: row.vehicle_model || '차종 미확인',
           plate,
           createdAt: row.created_at,
-          items: items.results,
-          payments: payments.results,
+          items: itemsByOrderId.get(row.id) ?? [],
+          payments: paymentsByOrderId.get(row.id) ?? [],
         };
       }),
     );

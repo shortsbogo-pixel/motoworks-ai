@@ -33,6 +33,18 @@ interface OrdersResponse {
     id: string;
     shopId: string;
     customerName: string;
+    items: Array<{
+      normalized_name: string | null;
+      quantity: number;
+      unit_price: number;
+      amount: number;
+    }>;
+    payments: Array<{
+      method: string;
+      amount: number;
+      paid_at: number | null;
+      note: string | null;
+    }>;
     [key: string]: unknown;
   }>;
   total?: number;
@@ -409,7 +421,15 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       });
 
       const lookupRes = await postLookupPlate(lookupReq);
-      const lookupData = (await lookupRes.json()) as any;
+      const lookupData = (await lookupRes.json()) as {
+        status: string;
+        matchType: string;
+        candidate: {
+          fullPlate: string;
+          customerName: string;
+        };
+        plateDigits: string;
+      };
 
       expect(lookupData.status).toBe('single_match');
       expect(lookupData.matchType).toBe('exact_4');
@@ -611,6 +631,163 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       expect(data.orders).toHaveLength(150);
       expect(data.total).toBe(150);
       expect(data.truncated).toBe(false);
+    });
+
+    it('child 데이터를 주문별로 매핑하고 다른 organization/shop 행을 제외한다', async () => {
+      const { GET: getOrders } = await import('../app/api/orders/route');
+      const now = Date.now();
+      const otherOrganizationId = 'org:orders-scope-regression';
+
+      await clearAllOrders();
+      await d1
+        .prepare(
+          `INSERT OR IGNORE INTO organizations (id, name, created_at, updated_at)
+           VALUES (?1, 'Orders Scope Regression', ?2, ?2)`,
+        )
+        .bind(otherOrganizationId, now)
+        .run();
+
+      await d1.batch([
+        d1
+          .prepare(
+            `INSERT INTO service_orders
+               (id, organization_id, shop_id, shop_certainty, service_type, status, total_amount, created_at, updated_at)
+             VALUES (?1, ?2, 'yongjeon', 'confirmed', 'regular', 'approved', 30000, ?3, ?3)`,
+          )
+          .bind('ord_child_a', ORGANIZATION_ID, now + 2),
+        d1
+          .prepare(
+            `INSERT INTO service_orders
+               (id, organization_id, shop_id, shop_certainty, service_type, status, total_amount, created_at, updated_at)
+             VALUES (?1, ?2, 'yongjeon', 'confirmed', 'regular', 'approved', 0, ?3, ?3)`,
+          )
+          .bind('ord_child_empty', ORGANIZATION_ID, now + 1),
+      ]);
+
+      await d1.batch([
+        d1
+          .prepare(
+            `INSERT INTO service_items
+               (id, organization_id, shop_id, service_order_id, normalized_name, quantity, unit_price, amount, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, ?7, ?7)`,
+          )
+          .bind(
+            'item_child_valid',
+            ORGANIZATION_ID,
+            'yongjeon',
+            'ord_child_a',
+            '엔진오일',
+            30000,
+            now,
+          ),
+        d1
+          .prepare(
+            `INSERT INTO service_items
+               (id, organization_id, shop_id, service_order_id, normalized_name, quantity, unit_price, amount, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 1, ?6, ?6)`,
+          )
+          .bind(
+            'item_child_other_org',
+            otherOrganizationId,
+            'yongjeon',
+            'ord_child_a',
+            'other-org-item',
+            now,
+          ),
+        d1
+          .prepare(
+            `INSERT INTO service_items
+               (id, organization_id, shop_id, service_order_id, normalized_name, quantity, unit_price, amount, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 1, ?6, ?6)`,
+          )
+          .bind(
+            'item_child_other_shop',
+            ORGANIZATION_ID,
+            'jayang',
+            'ord_child_a',
+            'other-shop-item',
+            now,
+          ),
+        d1
+          .prepare(
+            `INSERT INTO payments
+               (id, organization_id, shop_id, service_order_id, method, amount, paid_at, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'card', ?5, ?6, ?7, ?6, ?6)`,
+          )
+          .bind(
+            'payment_child_valid',
+            ORGANIZATION_ID,
+            'yongjeon',
+            'ord_child_a',
+            30000,
+            now,
+            'valid-payment',
+          ),
+        d1
+          .prepare(
+            `INSERT INTO payments
+               (id, organization_id, shop_id, service_order_id, method, amount, paid_at, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'cash', 1, ?5, ?6, ?5, ?5)`,
+          )
+          .bind(
+            'payment_child_other_org',
+            otherOrganizationId,
+            'yongjeon',
+            'ord_child_a',
+            now,
+            'other-org-payment',
+          ),
+        d1
+          .prepare(
+            `INSERT INTO payments
+               (id, organization_id, shop_id, service_order_id, method, amount, paid_at, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'transfer', 1, ?5, ?6, ?5, ?5)`,
+          )
+          .bind(
+            'payment_child_other_shop',
+            ORGANIZATION_ID,
+            'jayang',
+            'ord_child_a',
+            now,
+            'other-shop-payment',
+          ),
+      ]);
+
+      const adminCookie = await createAuthCookie(
+        'user:owner:shortsbogo@gmail.com',
+        'shortsbogo@gmail.com',
+      );
+      const res = await getOrders(
+        new Request('http://localhost:5173/api/orders', {
+          headers: { Cookie: adminCookie },
+        }),
+      );
+
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as OrdersResponse;
+      const populatedOrder = data.orders.find((order) => order.id === 'ord_child_a');
+      const emptyOrder = data.orders.find(
+        (order) => order.id === 'ord_child_empty',
+      );
+
+      expect(populatedOrder?.items).toEqual([
+        {
+          normalized_name: '엔진오일',
+          quantity: 1,
+          unit_price: 30000,
+          amount: 30000,
+        },
+      ]);
+      expect(populatedOrder?.payments).toEqual([
+        {
+          method: 'card',
+          amount: 30000,
+          paid_at: now,
+          note: 'valid-payment',
+        },
+      ]);
+      expect(emptyOrder?.items).toEqual([]);
+      expect(emptyOrder?.payments).toEqual([]);
     });
 
     it('지점 권한이 다른 사용자의 total이 자기 지점 건수만 센다 (타 지점 건수 누출 방지)', async () => {
