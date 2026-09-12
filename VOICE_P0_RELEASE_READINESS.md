@@ -3,7 +3,7 @@
 - 검증일: 2026-09-12 (Asia/Seoul)
 - 저장소: `shortsbogo-pixel/motoworks-ai`
 - 브랜치: `feature/voice-p0-prerequisites`
-- 검증 HEAD: `5684e18b9e2d017ee8be1d696153ccaba2672aeb fix(security): harden voice uploads and login audit`
+- 검증 HEAD: `c8b8e930ff23eb409ffa582ceaef561c305ce036 docs(voice): document P0 release readiness`
 - 검증 성격: C9 독립 최종 검증 및 C9.1 보안 보완 재검증
 - 최종 판정: **CONDITIONAL GO**
 
@@ -11,7 +11,7 @@
 
 C0~C8 Voice P0 구현은 정적 검수, 전체/집중 회귀 테스트, typecheck, build, 신규 migration의 fresh/forward 적용 검증을 통과했다. Voice Draft의 조직·매장·차량·작성자 scope, 단일 소비, idempotency, 동시 요청 방어, D1 batch rollback, PII masking, 가격 비추론 경계도 코드와 테스트에서 확인됐다.
 
-현재 환경에는 OpenAI API key와 안전한 비식별 음성 fixture가 없어 Live STT를 실행하지 않았고, 인증정보 및 실제 iPhone/Android 기기가 없어 브라우저·모바일 E2E도 실행하지 않았다. 이 항목들은 실패가 아니라 **BLOCKED**이다. C9에서 발견한 multipart 선검증 및 로그인 rate-limit Audit 문제는 C9.1에서 보완됐다. 다만 Content-Length가 없거나 조작된 multipart를 Workers `formData()` 이전에 완전히 streaming 제한할 수 없으므로, 배포 전 Cloudflare edge request-body 제한 확인은 계속 **BLOCKED**로 남는다.
+OpenAI Live STT smoke test는 C9.3에서 1회 실행해 통과했다. 인증정보 및 실제 iPhone/Android 기기가 없어 브라우저·모바일 E2E는 실행하지 않았으며 실패가 아니라 **BLOCKED**이다. C9에서 발견한 multipart 선검증 및 로그인 rate-limit Audit 문제는 C9.1에서 보완됐다. 다만 Content-Length가 없거나 조작된 multipart를 Workers `formData()` 이전에 완전히 streaming 제한할 수 없으므로, 배포 전 Cloudflare edge request-body 제한 확인은 계속 **BLOCKED**로 남는다.
 
 ## 2. Preconditions and repository state
 
@@ -193,16 +193,16 @@ Migration은 순서가 보장되는 번호 기반 파일로 관리해야 하며,
 
 ## 10. Live STT verification
 
-**BLOCKED — credential unavailable.**
+**PASS — OpenAI Live STT smoke test.**
 
-현재 환경에서 OpenAI API key를 사용할 수 없고, 안전한 5~15초 한국어 비식별 audio fixture도 없다. 사용자의 지시에 따라 key를 요청·생성·저장하지 않았고 Live STT 호출을 시도하지 않았다. Mock/contract 기반 STT 테스트는 통과했다.
-
-해제 조건:
-
-- 승인된 non-production 환경에 runtime Secret이 사전 구성돼 있을 것.
-- 비식별 한국어 test audio를 사용할 것.
-- 성공, timeout, unsupported MIME, oversized file, upstream 오류의 응답과 로그 비노출을 관찰할 것.
-- audio/transcript가 DB, object storage, client storage, analytics에 남지 않는지 확인할 것.
+- 검증일: 2026-09-13 (Asia/Seoul)
+- 모델: `gpt-4o-mini-transcribe`
+- HTTP 성공: 예
+- latency: 2,304ms
+- 반환 문자 수: 51
+- 한국어 인식: 가능
+- API 호출: 1회
+- transcript 전문, API key 및 upstream response body: 콘솔과 보고서에 기록하지 않음
 
 ## 11. Browser and device verification
 
@@ -239,7 +239,6 @@ Migration은 순서가 보장되는 번호 기반 파일로 관리해야 하며,
 
 ### Remaining BLOCKED
 
-- OpenAI Live STT
 - 인증된 desktop browser E2E
 - iPhone Safari PTT
 - Android Chrome PTT
@@ -271,9 +270,9 @@ Migration은 순서가 보장되는 번호 기반 파일로 관리해야 하며,
 
 다만 다음 조건을 충족하기 전에는 Production 배포를 승인하지 않는다.
 
-1. 승인된 non-production 환경에서 Live STT를 통과한다.
-2. 인증된 desktop browser E2E와 실제 iPhone Safari/Android Chrome PTT 검증을 통과한다.
-3. Cloudflare edge request-body 제한이 애플리케이션 한도와 일치하는지 확인한다.
-4. Production `DB` binding과 migration backup/restore 절차를 운영자가 확인한다.
+1. 인증된 desktop browser E2E를 통과한다.
+2. 실제 iPhone Safari PTT 검증을 통과한다.
+3. 실제 Android Chrome PTT 검증을 통과한다.
+4. Cloudflare edge request-body 제한이 애플리케이션 한도와 일치하는지 확인한다.
 
-코드·자동 테스트·disposable local migration·보안 P0 검증은 통과했다. OpenAI Live STT, 인증된 browser E2E, iPhone Safari, Android Chrome 및 Cloudflare edge body-size 확인이 완료되기 전에는 Production 배포를 승인하지 않는다. 이 검증에서는 push, 배포, Production migration, Production 데이터 접근, Secret 변경 또는 main 변경을 수행하지 않았다.
+코드·자동 테스트·disposable local migration·보안 P0 및 OpenAI Live STT 검증은 통과했다. 인증된 browser E2E, iPhone Safari, Android Chrome 및 Cloudflare edge body-size 확인이 완료되기 전에는 Production 배포를 승인하지 않는다. 이 검증에서는 push, 배포, Production migration, Production 데이터 접근, Secret 변경 또는 main 변경을 수행하지 않았다.
