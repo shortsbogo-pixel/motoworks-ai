@@ -204,11 +204,15 @@ cf8b8e1 feat: implement manual on-site intake with D1 idempotency
 ### 0. 후속 과제 — 2026-09-29 페이지네이션 작업 중 발견, 미수정
 줄 번호는 2026-09-29 워킹트리 기준. 각 항목은 별도 티켓으로만 수정한다.
 
-1. 🔴 **최우선 — OCR 검수 승인 경로에서 음수 금액 저장 가능**
-   - `app/api/reviews/[id]/route.ts:327` — `replace(/[^0-9-]/g, '')`가 `-`를 남겨 OCR·수정값 `-50,000` → `-50000`
-   - 그 값이 그대로 `service_orders.total_amount`(`:345`), `service_items`(`:365`), `payments.amount`(`:391`), 렌트 미수금(`:410,431`)에 들어감. 금액 범위 검증 없음
-   - 영향: 매출·결제수단 합계·미수금이 음수로 상쇄됨. `/api/dashboard` paymentBreakdown은 음수를 그대로 합산(의도적, 데이터 대조용)
-   - 참고: 수기 접수 경로는 `requireMoney`로 0~1억 정수만 허용 (`app/api/orders/route.ts:193`)
+1. ✅ **[수정 완료·미커밋 2026-09-29] OCR 검수 승인 경로에서 음수 금액 저장 가능**
+   - 원인: `app/api/reviews/[id]/route.ts`(수정 전 `:327`) — `replace(/[^0-9-]/g, '')`가 `-`를 남겨 `-50,000` → `-50000`이 전표·항목·결제·렌트 미수금에 저장됨. 상한 없음
+   - 수정: `lib/domain.ts` `parseApprovedAmount()` — 음수 기호(`-` `−` `－`) 포함 또는 1억 원 초과면 거절, 빈 값은 기존대로 0원. 라우트는 batch 실행 전에 400 반환 → 검수 작업은 `pending` 유지, 아무것도 저장 안 됨
+   - 테스트: `tests/domain.test.ts` "검수 승인 금액 판정" 4건, `tests/api_integration.test.ts` 시나리오 10 (거절 시 저장 0건, 양수로 수정하면 승인)
+   - 남은 것:
+     - **이미 저장된 음수 데이터**는 원격 D1에서 사용자가 직접 확인 필요: `SELECT COUNT(*) FROM service_orders WHERE total_amount < 0;` / `SELECT COUNT(*) FROM payments WHERE amount < 0;`
+     - `lib/gemini.ts:271` 같은 정규식 — 검수 화면 표시용 금액과 "0원 정비" 집계에만 쓰이고 저장되지 않음. 음수는 승인 시점에 서버가 차단
+     - 소수점 표기(`7.5만원` → 점이 지워져 `75`)는 여전히 오판. 천 단위 `.` 구분(`75.000`)과 구별 불가라 정책 결정 필요
+     - 두 금액이 한 칸에 병기되면(`75,000원 / 30,000원`) 숫자가 이어붙어 상한 초과로 거절됨 — 의도된 차단
 2. **수기 접수 `paymentMethod` 실행 시점 미검증**
    - `app/api/orders/route.ts:439` 타입만 `'card' | 'cash' | 'transfer'`, `:617` `body.paymentMethod || 'card'`를 그대로 저장
    - `payments.method` 컬럼에 CHECK 제약 없음 (`drizzle/0000_heavy_apocalypse.sql:174`) → 임의 문자열 저장 가능. 대시보드 집계에서는 `other`로 분류됨

@@ -12,7 +12,7 @@ import {
   SENSITIVE_FIELDS,
   type MotoworksEnv,
 } from '@/lib/server/motoworks';
-import { normalizePhone } from '@/lib/domain';
+import { normalizePhone, parseApprovedAmount } from '@/lib/domain';
 
 export const dynamic = 'force-dynamic';
 
@@ -323,8 +323,12 @@ export async function PATCH(
         finalValues.service_type === '리스';
       const serviceType = isRental ? 'rental' : 'personal';
 
-      const totalAmount =
-        Number(String(finalValues.amount || '0').replace(/[^0-9-]/g, '')) || 0;
+      // 음수·상한 초과 금액은 저장 전에 거절한다 (DB 쓰기는 아래 batch에서만 발생)
+      const parsedAmount = parseApprovedAmount(String(finalValues.amount || ''));
+      if (!parsedAmount.ok) {
+        return Response.json({ error: parsedAmount.error }, { status: 400 });
+      }
+      const totalAmount = parsedAmount.value;
 
       // 정비 주문 (service_orders) 생성
       createdOrderId = `so:${crypto.randomUUID()}`;

@@ -1069,4 +1069,105 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       expect(data.totalOrders).toBe(61);
     });
   });
+
+  // Scenario 10: 검수 승인 금액 검증 (음수·상한 초과 차단)
+  describe('시나리오 10: 검수 승인 시 음수 금액은 저장하지 않는다', () => {
+    it('OCR 금액이 음수면 400으로 거절하고 아무것도 저장하지 않으며, 금액 수정 후에는 승인된다', async () => {
+      const { PATCH: patchReview } = await import('../app/api/reviews/[id]/route');
+      const now = Date.now();
+      const docId = 'doc_negative_amount';
+      const batchId = 'batch_negative_amount';
+
+      await d1.batch([
+        d1
+          .prepare(
+            `INSERT INTO document_batches (id, organization_id, shop_id, uploaded_by, status, created_at, updated_at)
+             VALUES (?1, ?2, 'yongjeon', ?3, 'processed', ?4, ?4)`,
+          )
+          .bind(batchId, ORGANIZATION_ID, OWNER_USER_ID, now),
+        d1
+          .prepare(
+            `INSERT INTO documents (id, organization_id, shop_id, batch_id, original_object_key, original_file_name, mime_type, sha256, created_at, updated_at)
+             VALUES (?1, ?2, 'yongjeon', ?3, 'obj_negative', 'negative.jpg', 'image/jpeg', 'sha_negative_1', ?4, ?4)`,
+          )
+          .bind(docId, ORGANIZATION_ID, batchId, now),
+        d1
+          .prepare(
+            `INSERT INTO extraction_jobs (id, organization_id, shop_id, document_id, provider, mode, status, created_at, updated_at)
+             VALUES ('job_negative', ?1, 'yongjeon', ?2, 'gemini', 'auto', 'completed', ?3, ?3)`,
+          )
+          .bind(ORGANIZATION_ID, docId, now),
+        d1
+          .prepare(
+            `INSERT INTO review_tasks (id, organization_id, shop_id, document_id, status, reason_codes_json, created_at, updated_at)
+             VALUES ('rt_negative', ?1, 'yongjeon', ?2, 'pending', '[]', ?3, ?3)`,
+          )
+          .bind(ORGANIZATION_ID, docId, now),
+        d1
+          .prepare(
+            `INSERT INTO extracted_fields (id, organization_id, shop_id, document_id, job_id, field_key, raw_value, normalized_value, confidence, bounding_box_json, validation_status, created_at, updated_at)
+             VALUES ('fld_negative_amount', ?1, 'yongjeon', ?2, 'job_negative', 'amount', '-50,000', '-50,000', 0.9, '{}', 'review', ?3, ?3),
+                    ('fld_negative_date', ?1, 'yongjeon', ?2, 'job_negative', 'service_date', '2026-09-20', '2026-09-20', 0.99, '{}', 'valid', ?3, ?3)`,
+          )
+          .bind(ORGANIZATION_ID, docId, now),
+      ]);
+
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const approve = (fields: Array<{ id: string; key: string; correctedValue?: string }>) =>
+        patchReview(
+          new Request(`http://localhost:5173/api/reviews/${docId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+            body: JSON.stringify({ status: 'approved', fields }),
+          }),
+          { params: Promise.resolve({ id: docId }) },
+        );
+      const countFor = async (sql: string) =>
+        (await d1.prepare(sql).bind(docId).first<{ n: number }>())?.n ?? 0;
+
+      // 1) OCR 값 그대로 승인 → 400, 저장 0건
+      const rejected = await approve([
+        { id: 'fld_negative_amount', key: 'amount' },
+        { id: 'fld_negative_date', key: 'service_date' },
+      ]);
+      expect(rejected.status).toBe(400);
+      expect(((await rejected.json()) as JsonErrorResponse).error).toContain('음수 금액');
+
+      const task = await d1
+        .prepare(`SELECT status FROM review_tasks WHERE id = 'rt_negative'`)
+        .first<{ status: string }>();
+      expect(task?.status).toBe('pending');
+      expect(await countFor(`SELECT COUNT(*) AS n FROM service_orders WHERE document_id = ?1`)).toBe(0);
+      expect(
+        await countFor(
+          `SELECT COUNT(*) AS n FROM payments WHERE service_order_id IN (SELECT id FROM service_orders WHERE document_id = ?1)`,
+        ),
+      ).toBe(0);
+      expect(await countFor(`SELECT COUNT(*) AS n FROM correction_logs WHERE document_id = ?1`)).toBe(0);
+
+      // 2) 검수자가 음수로 수정해 보내도 거절
+      const rejectedCorrection = await approve([
+        { id: 'fld_negative_amount', key: 'amount', correctedValue: '−30,000' },
+      ]);
+      expect(rejectedCorrection.status).toBe(400);
+
+      // 3) 양수로 수정하면 승인되고 금액이 그대로 저장된다
+      const approved = await approve([
+        { id: 'fld_negative_amount', key: 'amount', correctedValue: '50,000' },
+        { id: 'fld_negative_date', key: 'service_date' },
+      ]);
+      expect(approved.status).toBe(200);
+
+      const order = await d1
+        .prepare(`SELECT id, total_amount FROM service_orders WHERE document_id = ?1`)
+        .bind(docId)
+        .first<{ id: string; total_amount: number }>();
+      expect(order?.total_amount).toBe(50000);
+      const payment = await d1
+        .prepare(`SELECT amount FROM payments WHERE service_order_id = ?1`)
+        .bind(order!.id)
+        .first<{ amount: number }>();
+      expect(payment?.amount).toBe(50000);
+    });
+  });
 });

@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildDuplicateFingerprint,
   evaluateAutoRegistration,
+  MAX_APPROVED_AMOUNT,
   normalizePhone,
+  parseApprovedAmount,
 } from '../lib/domain';
 
 const valid = {
@@ -90,5 +92,34 @@ describe('식별 및 중복 보조 로직', () => {
       ],
     });
     expect(a).toBe(b);
+  });
+});
+
+describe('검수 승인 금액 판정', () => {
+  it('쉼표·원·₩ 표기를 정수 금액으로 바꾼다', () => {
+    expect(parseApprovedAmount('75,000')).toEqual({ ok: true, value: 75000 });
+    expect(parseApprovedAmount('75,000원')).toEqual({ ok: true, value: 75000 });
+    expect(parseApprovedAmount('₩ 120,000')).toEqual({ ok: true, value: 120000 });
+  });
+
+  it('빈 값과 0원은 0으로 허용한다 (0원 정비는 별도 확인 흐름)', () => {
+    expect(parseApprovedAmount('')).toEqual({ ok: true, value: 0 });
+    expect(parseApprovedAmount('0원')).toEqual({ ok: true, value: 0 });
+  });
+
+  it('음수 기호가 있으면 거절한다 (-, −, －)', () => {
+    for (const raw of ['-50,000', '−50000', '－50,000원', '₩-1', '75,000-']) {
+      expect(parseApprovedAmount(raw).ok, raw).toBe(false);
+    }
+  });
+
+  it('1억 원까지 허용하고 초과는 거절한다', () => {
+    expect(parseApprovedAmount('100,000,000')).toEqual({
+      ok: true,
+      value: MAX_APPROVED_AMOUNT,
+    });
+    expect(parseApprovedAmount('100,000,001').ok).toBe(false);
+    // 숫자가 붙어 큰 값이 되는 표기(두 금액 병기)도 상한에서 걸린다
+    expect(parseApprovedAmount('75,000원 / 30,000원').ok).toBe(false);
   });
 });

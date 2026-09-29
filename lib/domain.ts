@@ -85,6 +85,33 @@ export function normalizePhone(value: string) {
   return value.trim();
 }
 
+// 검수 승인 금액 상한 (수기 접수 requireMoney와 동일한 1억 원)
+export const MAX_APPROVED_AMOUNT = 100_000_000;
+
+export type ApprovedAmountResult =
+  | { ok: true; value: number }
+  | { ok: false; error: string };
+
+/**
+ * OCR·검수 수정값의 금액 문자열을 승인용 정수(원)로 변환한다.
+ * 쉼표·'원'·'₩' 등 숫자 외 문자는 무시하고, 빈 값은 0원으로 본다.
+ * 음수 기호(-, −, －)가 있거나 상한을 넘으면 거절한다.
+ */
+export function parseApprovedAmount(raw: string): ApprovedAmountResult {
+  if (/[-−－]/.test(raw)) {
+    return { ok: false, error: '음수 금액은 승인할 수 없습니다. 금액을 확인해 수정한 뒤 승인하세요.' };
+  }
+  const digits = raw.replace(/[^0-9]/g, '');
+  const value = digits ? Number(digits) : 0;
+  if (!Number.isSafeInteger(value) || value > MAX_APPROVED_AMOUNT) {
+    return {
+      ok: false,
+      error: `금액은 0~${MAX_APPROVED_AMOUNT.toLocaleString('ko-KR')}원 사이여야 합니다. 금액을 확인해 수정한 뒤 승인하세요.`,
+    };
+  }
+  return { ok: true, value };
+}
+
 export function buildDuplicateFingerprint(parts: {
   imageHash: string;
   batchId: string;
