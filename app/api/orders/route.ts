@@ -24,12 +24,19 @@ import {
   prepareVoiceOrderInsertGuard,
   type VoiceDraftConsumptionInput,
 } from '@/lib/server/voice-drafts';
+import {
+  encodeOrderListCursor,
+  parseOrderListQuery,
+} from '@/lib/orders-pagination';
 
 export const dynamic = 'force-dynamic';
 
 const MAX_MONEY_AMOUNT = 100_000_000;
 const MAX_ITEM_QUANTITY = 999;
 const ORDER_CHILD_QUERY_CHUNK_SIZE = 75;
+// 기간 필터 기준일: 정비일이 있으면 정비일, 없으면 생성 시각(ms)의 한국 시간 날짜
+const ORDER_LIST_DATE_SQL =
+  "COALESCE(so.approved_service_date, date(so.created_at / 1000, 'unixepoch', '+9 hours'))";
 
 type VoiceDraftReference = {
   draftId: string;
@@ -199,34 +206,56 @@ export async function GET(request: Request) {
   try {
     const user = await requirePermission(request, runtime, 'view');
     const url = new URL(request.url);
-    const shopParam = url.searchParams.get('shopId');
+    const parsedQuery = parseOrderListQuery(url.searchParams);
+    if (!parsedQuery.ok) {
+      throw new HttpError(400, parsedQuery.error);
+    }
+    const query = parsedQuery.value;
 
     const allowedShops = getAllowedShops(user, 'view');
     if (allowedShops.length === 0) {
-      return Response.json({ orders: [], total: 0, truncated: false });
+      return Response.json({ items: [], nextCursor: null });
     }
 
-    const targetShops = shopParam
-      ? allowedShops.filter((s) => s === shopParam)
+    // 지점 필터는 권한 검사를 통과한 지점 안에서만 적용된다 (권한 밖 shopId → 빈 결과)
+    const targetShops = query.shopId
+      ? allowedShops.filter((s) => s === query.shopId)
       : allowedShops;
 
     if (targetShops.length === 0) {
-      return Response.json({ orders: [], total: 0, truncated: false });
+      return Response.json({ items: [], nextCursor: null });
     }
 
     const canViewPii = hasPermission(user, 'view_pii');
     const shopPlaceholders = targetShops.map(() => '?').join(',');
 
-    const countRow = await runtime.DB.prepare(
-      `SELECT COUNT(*) AS total
-         FROM service_orders so
-        WHERE so.organization_id = ? AND so.shop_id IN (${shopPlaceholders})`,
-    )
-      .bind(ORGANIZATION_ID, ...targetShops)
-      .first<{ total: number }>();
+    const conditions = [
+      'so.organization_id = ?',
+      `so.shop_id IN (${shopPlaceholders})`,
+    ];
+    const conditionBinds: Array<string | number> = [ORGANIZATION_ID, ...targetShops];
+    if (query.status) {
+      conditions.push('so.status = ?');
+      conditionBinds.push(query.status);
+    }
+    if (query.from) {
+      conditions.push(`${ORDER_LIST_DATE_SQL} >= ?`);
+      conditionBinds.push(query.from);
+    }
+    if (query.to) {
+      conditions.push(`${ORDER_LIST_DATE_SQL} <= ?`);
+      conditionBinds.push(query.to);
+    }
+    if (query.cursor) {
+      conditions.push('(so.created_at < ? OR (so.created_at = ? AND so.id < ?))');
+      conditionBinds.push(
+        query.cursor.createdAt,
+        query.cursor.createdAt,
+        query.cursor.id,
+      );
+    }
 
-    const total = countRow?.total ?? 0;
-
+    // limit + 1건을 읽어 다음 페이지 존재 여부를 판단한다
     const rows = await runtime.DB.prepare(
       `SELECT so.id, so.shop_id, s.name AS shop_name, so.approved_service_date,
               so.service_type, so.status, so.total_amount, so.created_at,
@@ -236,11 +265,11 @@ export async function GET(request: Request) {
          LEFT JOIN shops s ON s.id = so.shop_id
          LEFT JOIN customers c ON c.id = so.customer_id
          LEFT JOIN vehicles v ON v.id = so.vehicle_id
-        WHERE so.organization_id = ? AND so.shop_id IN (${shopPlaceholders})
-        ORDER BY so.created_at DESC
-        LIMIT 200`,
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY so.created_at DESC, so.id DESC
+        LIMIT ?`,
     )
-      .bind(ORGANIZATION_ID, ...targetShops)
+      .bind(...conditionBinds, query.limit + 1)
       .all<{
         id: string;
         shop_id: string;
@@ -256,12 +285,20 @@ export async function GET(request: Request) {
         plate_encrypted: string | null;
       }>();
 
+    const hasMore = rows.results.length > query.limit;
+    const pageRows = hasMore ? rows.results.slice(0, query.limit) : rows.results;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeOrderListCursor({ createdAt: lastRow.created_at, id: lastRow.id })
+        : null;
+
     const itemsByOrderId = new Map<string, Omit<OrderItemRow, 'service_order_id'>[]>();
     const paymentsByOrderId = new Map<
       string,
       Omit<OrderPaymentRow, 'service_order_id'>[]
     >();
-    const orderIds = rows.results.map((row) => row.id);
+    const orderIds = pageRows.map((row) => row.id);
 
     for (
       let offset = 0;
@@ -322,8 +359,8 @@ export async function GET(request: Request) {
       }
     }
 
-    const orders = await Promise.all(
-      rows.results.map(async (row) => {
+    const orderRecords = await Promise.all(
+      pageRows.map(async (row) => {
         let customerName = row.customer_name || '고객 미확인';
         if (row.customer_name && row.customer_name.startsWith('v1:') && runtime.DATA_ENCRYPTION_KEY) {
           customerName = await decryptValue(row.customer_name, runtime.DATA_ENCRYPTION_KEY);
@@ -369,12 +406,9 @@ export async function GET(request: Request) {
       }),
     );
 
-    const truncated = total > orders.length;
-
     return Response.json({
-      orders,
-      total,
-      truncated,
+      items: orderRecords,
+      nextCursor,
     });
   } catch (error) {
     return errorResponse(error);

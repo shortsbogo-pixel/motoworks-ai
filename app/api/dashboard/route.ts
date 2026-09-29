@@ -10,6 +10,18 @@ import {
 
 export const dynamic = 'force-dynamic';
 
+type PaymentBreakdown = {
+  card: number;
+  cash: number;
+  transfer: number;
+  rentalBilling: number;
+  other: number;
+};
+
+function emptyPaymentBreakdown(): PaymentBreakdown {
+  return { card: 0, cash: 0, transfer: 0, rentalBilling: 0, other: 0 };
+}
+
 export async function GET(request: Request) {
   const runtime = env as unknown as MotoworksEnv;
   try {
@@ -22,6 +34,8 @@ export async function GET(request: Request) {
         totalRevenue: 0,
         pendingReviewCount: 0,
         rentalOutstanding: 0,
+        paymentBreakdown: emptyPaymentBreakdown(),
+        exportableOrders: 0,
         shops: [],
       });
     }
@@ -73,11 +87,51 @@ export async function GET(request: Request) {
       .bind(ORGANIZATION_ID, ...allowedShops)
       .first<{ total_due: number }>();
 
+    // 결제수단별 합계 (승인 건, 전 기간). 3종 외 값은 other로 모으고 음수는 그대로 상쇄한다.
+    const paymentRows = await runtime.DB.prepare(
+      `SELECT p.method, COALESCE(SUM(p.amount), 0) AS total
+         FROM payments p
+         JOIN service_orders so
+           ON so.id = p.service_order_id
+          AND so.organization_id = p.organization_id
+          AND so.shop_id = p.shop_id
+        WHERE p.organization_id = ? AND so.status = 'approved' AND p.shop_id IN (${shopPlaceholders})
+        GROUP BY p.method`,
+    )
+      .bind(ORGANIZATION_ID, ...allowedShops)
+      .all<{ method: string; total: number }>();
+
+    const paymentBreakdown = emptyPaymentBreakdown();
+    for (const row of paymentRows.results) {
+      if (row.method === 'card') paymentBreakdown.card += row.total;
+      else if (row.method === 'cash') paymentBreakdown.cash += row.total;
+      else if (row.method === 'transfer') paymentBreakdown.transfer += row.total;
+      else if (row.method === 'rental_billing') paymentBreakdown.rentalBilling += row.total;
+      else paymentBreakdown.other += row.total;
+    }
+
+    // 엑셀 내보내기 대상 건수 (excel_export 권한 지점 기준, /api/excel GET과 같은 조건)
+    const exportShops = getAllowedShops(user, 'excel_export');
+    let exportableOrders = 0;
+    if (exportShops.length > 0) {
+      const exportPlaceholders = exportShops.map(() => '?').join(',');
+      const exportRow = await runtime.DB.prepare(
+        `SELECT COUNT(id) AS export_count
+           FROM service_orders
+          WHERE organization_id = ? AND status = 'approved' AND shop_id IN (${exportPlaceholders})`,
+      )
+        .bind(ORGANIZATION_ID, ...exportShops)
+        .first<{ export_count: number }>();
+      exportableOrders = exportRow?.export_count ?? 0;
+    }
+
     return Response.json({
       totalOrders: totals?.total_orders ?? 0,
       totalRevenue: totals?.total_revenue ?? 0,
       pendingReviewCount: pendingCount?.pending_count ?? 0,
       rentalOutstanding: rentalReceivables?.total_due ?? 0,
+      paymentBreakdown,
+      exportableOrders,
       shops: shopRows.results.map((r) => ({
         id: r.id,
         name: r.name || SHOP_NAMES[r.id] || r.id,

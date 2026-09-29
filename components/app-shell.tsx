@@ -51,6 +51,11 @@ import { shouldHighlightField, type ReviewDocument } from '@/lib/domain';
 import { optimizeReceiptImage, generatePreviewDataUrl } from '@/lib/client/image-optimizer';
 import { LoginView, type UserProfile } from '@/components/login-view';
 import { ManualOrderModal } from '@/components/manual-order-modal';
+import {
+  ORDER_LIST_DEFAULT_LIMIT,
+  ORDER_LIST_MAX_LIMIT,
+  ORDER_STATUSES,
+} from '@/lib/orders-pagination';
 
 export type DesignTheme = 'cockpit' | 'enterprise' | 'industrial';
 
@@ -258,6 +263,16 @@ export type DashboardStats = {
   totalRevenue: number;
   pendingReviewCount: number;
   rentalOutstanding: number;
+  // 승인 건, 전 기간, 허용 지점 기준 결제수단별 합계 (/api/dashboard SQL 집계)
+  paymentBreakdown: {
+    card: number;
+    cash: number;
+    transfer: number;
+    rentalBilling: number;
+    other: number;
+  };
+  // excel_export 권한 지점 기준 승인 건수 (/api/excel 내보내기 대상과 동일)
+  exportableOrders: number;
   shops: Array<{
     id: string;
     name: string;
@@ -298,10 +313,8 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
   const [view, setView] = useState<View>('dashboard');
   const [documents, setDocuments] = useState<ReviewDocument[]>([]);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
-  const [ordersMeta, setOrdersMeta] = useState<{ total: number; truncated: boolean }>({
-    total: 0,
-    truncated: false,
-  });
+  // refreshAllData 호출마다 증가 → 정비내역 뷰가 첫 페이지부터 다시 불러온다
+  const [ordersReloadToken, setOrdersReloadToken] = useState(0);
   const [customers, setCustomers] = useState<CustomerRecord[]>([]);
   const [rentals, setRentals] = useState<RentalRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
@@ -350,20 +363,13 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
         }
       }
 
-      // 2. 승인된 정비내역
-      const ordRes = await fetch('/api/orders', { cache: 'no-store' });
+      // 2. 최근 정비내역 첫 페이지 (대시보드·분석 공용). 정비내역 뷰는 자체 페이지네이션으로 조회한다.
+      const ordRes = await fetch(`/api/orders?limit=${ORDER_LIST_MAX_LIMIT}`, { cache: 'no-store' });
       if (ordRes.ok) {
-        const payload = (await ordRes.json()) as {
-          orders?: OrderRecord[];
-          total?: number;
-          truncated?: boolean;
-        };
-        if (payload?.orders) setOrders(payload.orders);
-        setOrdersMeta({
-          total: typeof payload.total === 'number' ? payload.total : payload.orders?.length ?? 0,
-          truncated: !!payload.truncated,
-        });
+        const payload = (await ordRes.json()) as { items?: OrderRecord[] };
+        if (payload?.items) setOrders(payload.items);
       }
+      setOrdersReloadToken((token) => token + 1);
 
       // 3. 대시보드 통계
       const dashRes = await fetch('/api/dashboard', { cache: 'no-store' });
@@ -824,9 +830,8 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
           {view === 'orders' && (
             <Orders
               approved={approvedToday}
-              orders={orders}
-              total={ordersMeta.total}
-              truncated={ordersMeta.truncated}
+              stats={dashboardStats}
+              reloadToken={ordersReloadToken}
             />
           )}
           {view === 'guide' && (
@@ -848,7 +853,7 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
           {view === 'excel' && (
             <ExcelView
               documents={documents}
-              orders={orders}
+              stats={dashboardStats}
               setNotice={setNotice}
             />
           )}
@@ -1270,7 +1275,7 @@ function Dashboard({
           <div>
             <p className="eyebrow">최근 기록</p>
             <h2 className="section-title">
-              승인된 정비 {orders.length > 0 ? `(${orders.length}건)` : '(0건)'}
+              승인된 정비 ({stats?.totalOrders ?? 0}건)
             </h2>
           </div>
           <Button
@@ -2373,18 +2378,97 @@ function DocumentPreview({ document }: { document: ReviewDocument }) {
   );
 }
 
+type OrderListFilters = {
+  from: string;
+  to: string;
+  shopId: string;
+  status: string;
+};
+
+const EMPTY_ORDER_FILTERS: OrderListFilters = { from: '', to: '', shopId: '', status: '' };
+
+async function fetchOrderPage(
+  filters: OrderListFilters,
+  cursor: string | null,
+): Promise<{ items: OrderRecord[]; nextCursor: string | null }> {
+  const params = new URLSearchParams({ limit: String(ORDER_LIST_DEFAULT_LIMIT) });
+  if (filters.from) params.set('from', filters.from);
+  if (filters.to) params.set('to', filters.to);
+  if (filters.shopId) params.set('shopId', filters.shopId);
+  if (filters.status) params.set('status', filters.status);
+  if (cursor) params.set('cursor', cursor);
+  const res = await fetch(`/api/orders?${params.toString()}`, { cache: 'no-store' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    items?: OrderRecord[];
+    nextCursor?: string | null;
+    error?: string;
+  };
+  if (!res.ok) throw new Error(payload.error || '정비내역을 불러오지 못했습니다.');
+  return { items: payload.items ?? [], nextCursor: payload.nextCursor ?? null };
+}
+
 function Orders({
   approved,
-  orders,
-  total = 0,
-  truncated = false,
+  stats,
+  reloadToken,
 }: {
   approved: ReviewDocument[];
-  orders: OrderRecord[];
-  total?: number;
-  truncated?: boolean;
+  stats: DashboardStats | null;
+  reloadToken: number;
 }) {
-  const isDbLive = orders.length > 0;
+  const [filters, setFilters] = useState<OrderListFilters>(EMPTY_ORDER_FILTERS);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  // 필터 변경·재조회 시 늦게 도착한 이전 응답을 버리기 위한 요청 번호
+  const requestSeq = useRef(0);
+
+  // 상태 갱신은 응답 콜백에서만 한다 (요청 전 로딩 표시는 호출하는 이벤트 핸들러가 담당)
+  const startPageRequest = (activeFilters: OrderListFilters, cursor: string | null) => {
+    const seq = ++requestSeq.current;
+    fetchOrderPage(activeFilters, cursor).then(
+      (page) => {
+        if (seq !== requestSeq.current) return;
+        setOrders((prev) => (cursor ? [...prev, ...page.items] : page.items));
+        setNextCursor(page.nextCursor);
+        setLoadError('');
+        setLoading(false);
+      },
+      (error: unknown) => {
+        if (seq !== requestSeq.current) return;
+        setLoadError(error instanceof Error ? error.message : '정비내역을 불러오지 못했습니다.');
+        setLoading(false);
+      },
+    );
+  };
+
+  // 필터가 바뀌거나 상위에서 데이터가 갱신되면 첫 페이지부터 다시 조회한다 (첫 페이지 응답이 목록을 교체)
+  useEffect(() => {
+    startPageRequest(filters, null);
+  }, [filters, reloadToken]);
+
+  // 더 보기·다시 시도
+  const requestPage = (cursor: string | null) => {
+    setLoading(true);
+    setLoadError('');
+    startPageRequest(filters, cursor);
+  };
+
+  // 필터 변경 시 이전 조건의 목록·커서를 즉시 비운다 (조회는 위 effect가 수행)
+  const applyFilters = (next: OrderListFilters) => {
+    setOrders([]);
+    setNextCursor(null);
+    setLoading(true);
+    setLoadError('');
+    setFilters(next);
+  };
+  const updateFilter = (key: keyof OrderListFilters, value: string) =>
+    applyFilters({ ...filters, [key]: value });
+  const hasActiveFilter = Object.values(filters).some(Boolean);
+
+  // 필터 결과가 0건이어도 DB 조회 결과로 표시한다. 필터 없이 0건일 때만 기존처럼 검수 문서를 참조로 보여준다.
+  const isDbLive = orders.length > 0 || hasActiveFilter;
   const rows = isDbLive
     ? orders.map((o) => ({
         id: o.id,
@@ -2405,24 +2489,25 @@ function Orders({
         rawStatus: 'approved',
       }));
 
-  const paymentBreakdown = {
-    card: 0,
-    cash: 0,
-    transfer: 0,
-  };
-  if (isDbLive) {
-    for (const ord of orders) {
-      if (ord.status === 'approved' && ord.payments) {
-        for (const p of ord.payments) {
-          if (p.method === 'card') paymentBreakdown.card += p.amount;
-          else if (p.method === 'cash') paymentBreakdown.cash += p.amount;
-          else if (p.method === 'transfer') paymentBreakdown.transfer += p.amount;
-        }
-      }
-    }
-  }
+  // 결제수단 합계는 목록 페이지·필터와 무관하게 /api/dashboard 전체 집계를 사용한다
+  const paymentBreakdown = stats?.paymentBreakdown ?? null;
+  const isPaymentLive = (stats?.totalOrders ?? 0) > 0 && paymentBreakdown !== null;
+  const extraPaymentParts = paymentBreakdown
+    ? [
+        { label: '업체 청구', amount: paymentBreakdown.rentalBilling },
+        { label: '기타', amount: paymentBreakdown.other },
+      ].filter((part) => part.amount !== 0)
+    : [];
 
   const { isIndustrial, isEnterprise } = useDesignTheme();
+  const filterControlClass = `h-10 w-full rounded-lg border px-3 text-sm font-semibold ${
+    isEnterprise || isIndustrial
+      ? 'border-slate-300 bg-white text-slate-900'
+      : 'border-slate-700 bg-slate-950 text-slate-100'
+  }`;
+  const filterLabelClass = `text-xs font-bold ${
+    isEnterprise || isIndustrial ? 'text-slate-500' : 'text-slate-400'
+  }`;
 
   return (
     <section className="panel overflow-hidden">
@@ -2432,7 +2517,8 @@ function Orders({
         <div>
           <p className="eyebrow">{isDbLive ? '실제 영구 저장 데이터' : '기준 예시 데이터'}</p>
           <h2 className="section-title">
-            정비내역 {rows.length}건 {isDbLive ? '(DB 동기화 완료)' : '(검증 대기)'}
+            정비내역 {rows.length}건{' '}
+            {isDbLive ? (nextCursor ? '표시 중 (더 있음)' : '(DB 동기화 완료)') : '(검증 대기)'}
           </h2>
         </div>
         <Badge variant={isDbLive ? 'default' : 'outline'} className={
@@ -2449,21 +2535,133 @@ function Orders({
           {isDbLive ? '영구 데이터베이스 반영됨' : '참조 기준값'}
         </Badge>
       </div>
-      {truncated && (
-        <div className={`flex items-center gap-3 border-b px-5 py-3.5 text-sm font-medium ${
-          isEnterprise
-            ? 'bg-amber-50 text-amber-900 border-amber-200'
-            : isIndustrial
-              ? 'bg-amber-950/40 text-amber-300 border-amber-800/60'
-              : 'bg-amber-950/30 text-amber-400 border-amber-900/50'
+      <div className={`grid gap-3 border-b px-5 py-4 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1fr_auto] lg:items-end ${
+        isEnterprise || isIndustrial ? 'border-slate-200 bg-slate-50/60' : 'border-slate-800 bg-slate-900/40'
+      }`}>
+        <label className="space-y-1">
+          <span className={filterLabelClass}>정비일 시작</span>
+          <input
+            type="date"
+            aria-label="정비일 시작"
+            value={filters.from}
+            max={filters.to || undefined}
+            onChange={(event) => updateFilter('from', event.target.value)}
+            className={filterControlClass}
+          />
+        </label>
+        <label className="space-y-1">
+          <span className={filterLabelClass}>정비일 종료</span>
+          <input
+            type="date"
+            aria-label="정비일 종료"
+            value={filters.to}
+            min={filters.from || undefined}
+            onChange={(event) => updateFilter('to', event.target.value)}
+            className={filterControlClass}
+          />
+        </label>
+        <label className="space-y-1">
+          <span className={filterLabelClass}>지점</span>
+          <select
+            aria-label="지점 필터"
+            value={filters.shopId}
+            onChange={(event) => updateFilter('shopId', event.target.value)}
+            className={filterControlClass}
+          >
+            <option value="">전체 지점</option>
+            {(stats?.shops ?? []).map((shop) => (
+              <option key={shop.id} value={shop.id}>
+                {shop.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="space-y-1">
+          <span className={filterLabelClass}>상태</span>
+          <select
+            aria-label="상태 필터"
+            value={filters.status}
+            onChange={(event) => updateFilter('status', event.target.value)}
+            className={filterControlClass}
+          >
+            <option value="">전체 상태</option>
+            {ORDER_STATUSES.map((status) => (
+              <option key={status} value={status}>
+                {getOrderStatusLabel(status)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={!hasActiveFilter}
+          onClick={() => applyFilters(EMPTY_ORDER_FILTERS)}
+          className={`h-10 rounded-lg font-bold ${
+            isEnterprise || isIndustrial
+              ? 'border-slate-300 bg-white text-slate-700'
+              : 'border-slate-700 text-slate-300'
+          }`}
+        >
+          필터 초기화
+        </Button>
+      </div>
+      {loadError && (
+        <div className={`flex flex-wrap items-center gap-3 border-b px-5 py-3.5 text-sm font-medium ${
+          isEnterprise || isIndustrial
+            ? 'bg-rose-50 text-rose-800 border-rose-200'
+            : 'bg-rose-950/30 text-rose-300 border-rose-900/50'
         }`}>
-          <AlertTriangle className="shrink-0 text-amber-500" size={18} />
-          <p>
-            전체 <strong className="font-mono font-bold">{total}건</strong> 중 최근 200건만 표시됩니다. 결제수단별 합계도 표시된 건만 반영되니 참고하세요.
-          </p>
+          <AlertTriangle className="shrink-0 text-rose-500" size={18} />
+          <p className="flex-1">{loadError}</p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={loading}
+            onClick={() => requestPage(orders.length > 0 ? nextCursor : null)}
+            className="rounded-lg font-bold"
+          >
+            다시 시도
+          </Button>
         </div>
       )}
-      <OrderTable rows={rows} />
+      {loading && orders.length === 0 ? (
+        <div className={`flex items-center justify-center gap-2 p-8 text-sm font-semibold ${
+          isEnterprise || isIndustrial ? 'text-slate-500' : 'text-slate-400'
+        }`}>
+          <Spinner /> 정비내역을 불러오는 중
+        </div>
+      ) : (
+        <OrderTable rows={rows} />
+      )}
+      {nextCursor && orders.length > 0 && (
+        <div className={`flex justify-center border-t p-4 ${
+          isEnterprise || isIndustrial ? 'border-slate-200' : 'border-slate-800'
+        }`}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={loading}
+            onClick={() => requestPage(nextCursor)}
+            className={`min-w-40 rounded-xl font-bold ${
+              isEnterprise
+                ? 'border-blue-300 text-blue-700 hover:bg-blue-50'
+                : isIndustrial
+                  ? 'border-2 border-amber-500 bg-white text-amber-700 hover:bg-amber-50'
+                  : 'border-emerald-500/50 text-emerald-300 hover:bg-emerald-500/10'
+            }`}
+          >
+            {loading ? (
+              <>
+                <Spinner /> 불러오는 중
+              </>
+            ) : (
+              '더 보기'
+            )}
+          </Button>
+        </div>
+      )}
       <div className={`border-t p-5 ${
         isEnterprise || isIndustrial ? 'border-slate-200 bg-slate-50/60' : 'border-slate-800 bg-slate-900/60'
       }`}>
@@ -2471,23 +2669,28 @@ function Orders({
           <p className={`text-sm font-semibold ${
             isEnterprise || isIndustrial ? 'text-slate-800' : 'text-slate-300'
           }`}>
-            {isDbLive ? '실제 집계된 결제 수단별 금액 (승인 완료 건)' : '분할 결제 예시'}
+            {isPaymentLive ? '실제 집계된 결제 수단별 금액 (승인 완료 건)' : '분할 결제 예시'}
           </p>
-          {truncated && (
-            <span className={`text-xs font-semibold px-2 py-0.5 rounded ${
-              isEnterprise
-                ? 'bg-amber-100 text-amber-800'
-                : 'bg-amber-900/40 text-amber-400 border border-amber-800/50'
+          {isPaymentLive && (
+            <span className={`text-xs font-semibold ${
+              isEnterprise || isIndustrial ? 'text-slate-500' : 'text-slate-400'
             }`}>
-              * 표시된 200건 기준
+              전체 기간·허용 지점 기준 (목록 필터와 무관)
             </span>
           )}
         </div>
         <div className="mt-3 grid gap-3 sm:grid-cols-3">
-          <PaymentPart method="카드" amount={isDbLive ? paymentBreakdown.card : 30000} />
-          <PaymentPart method="현금" amount={isDbLive ? paymentBreakdown.cash : 10000} />
-          <PaymentPart method="이체" amount={isDbLive ? paymentBreakdown.transfer : 5000} />
+          <PaymentPart method="카드" amount={isPaymentLive && paymentBreakdown ? paymentBreakdown.card : 30000} />
+          <PaymentPart method="현금" amount={isPaymentLive && paymentBreakdown ? paymentBreakdown.cash : 10000} />
+          <PaymentPart method="이체" amount={isPaymentLive && paymentBreakdown ? paymentBreakdown.transfer : 5000} />
         </div>
+        {isPaymentLive && extraPaymentParts.length > 0 && (
+          <p className={`mt-3 text-xs font-semibold font-mono tabular-nums ${
+            isEnterprise || isIndustrial ? 'text-slate-600' : 'text-slate-400'
+          }`}>
+            {extraPaymentParts.map((part) => `${part.label} ${won.format(part.amount)}`).join(' · ')}
+          </p>
+        )}
       </div>
     </section>
   );
@@ -2969,11 +3172,11 @@ function Standards() {
 
 function ExcelView({
   documents,
-  orders,
+  stats,
   setNotice,
 }: {
   documents: ReviewDocument[];
-  orders: OrderRecord[];
+  stats: DashboardStats | null;
   setNotice: (value: string) => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -3088,7 +3291,7 @@ function ExcelView({
         <div className="my-5 rounded-xl bg-[#f5f7ff] p-4">
           <InfoRow
             label="DB 승인 데이터"
-            value={`${orders.length > 0 ? orders.length : documents.filter((i) => i.status === 'approved').length}건`}
+            value={`${stats ? stats.exportableOrders : documents.filter((i) => i.status === 'approved').length}건`}
           />
           <InfoRow label="시트 구성" value="정비내역, 정비항목, 고객목록, 렌트리스, 기준정보" />
           <InfoRow label="파일 형식" value="새 XLSX 파일 다운로드" />

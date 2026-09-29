@@ -29,7 +29,7 @@ interface JsonErrorResponse {
 }
 
 interface OrdersResponse {
-  orders: Array<{
+  items: Array<{
     id: string;
     shopId: string;
     customerName: string;
@@ -47,8 +47,7 @@ interface OrdersResponse {
     }>;
     [key: string]: unknown;
   }>;
-  total?: number;
-  truncated?: boolean;
+  nextCursor: string | null;
 }
 
 interface DashboardResponse {
@@ -56,7 +55,83 @@ interface DashboardResponse {
   totalRevenue: number;
   pendingReviewCount: number;
   rentalOutstanding: number;
+  paymentBreakdown: {
+    card: number;
+    cash: number;
+    transfer: number;
+    rentalBilling: number;
+    other: number;
+  };
+  exportableOrders: number;
   shops: unknown[];
+}
+
+const OWNER_USER_ID = 'user:owner:shortsbogo@gmail.com';
+const OWNER_EMAIL = 'shortsbogo@gmail.com';
+
+async function clearAllOrders() {
+  await d1.prepare(`DELETE FROM payments WHERE service_order_id IN (SELECT id FROM service_orders WHERE organization_id = ?1)`).bind(ORGANIZATION_ID).run();
+  await d1.prepare(`DELETE FROM service_items WHERE service_order_id IN (SELECT id FROM service_orders WHERE organization_id = ?1)`).bind(ORGANIZATION_ID).run();
+  await d1.prepare(`DELETE FROM service_orders WHERE organization_id = ?1`).bind(ORGANIZATION_ID).run();
+}
+
+type SeedOrder = {
+  id: string;
+  shopId?: string;
+  status?: string;
+  createdAt: number;
+  serviceDate?: string | null;
+  totalAmount?: number;
+};
+
+async function insertOrders(orders: SeedOrder[]) {
+  await d1.batch(
+    orders.map((order) =>
+      d1
+        .prepare(
+          `INSERT INTO service_orders
+             (id, organization_id, shop_id, approved_service_date, shop_certainty, service_type, status, total_amount, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, 'confirmed', 'regular', ?5, ?6, ?7, ?7)`,
+        )
+        .bind(
+          order.id,
+          ORGANIZATION_ID,
+          order.shopId ?? 'yongjeon',
+          order.serviceDate ?? null,
+          order.status ?? 'approved',
+          order.totalAmount ?? 10000,
+          order.createdAt,
+        ),
+    ),
+  );
+}
+
+async function fetchOrdersPage(cookie: string, query: string) {
+  const { GET: getOrders } = await import('../app/api/orders/route');
+  return getOrders(
+    new Request(`http://localhost:5173/api/orders?${query}`, {
+      headers: { Cookie: cookie },
+    }),
+  );
+}
+
+/** nextCursor가 null이 될 때까지 순회하며 페이지별 건수와 전체 id를 모은다. */
+async function traverseAllOrders(cookie: string, query: string) {
+  const ids: string[] = [];
+  const pageSizes: number[] = [];
+  let cursor: string | null = null;
+  for (let guard = 0; guard < 100; guard++) {
+    const params = new URLSearchParams(query);
+    if (cursor) params.set('cursor', cursor);
+    const res = await fetchOrdersPage(cookie, params.toString());
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as OrdersResponse;
+    ids.push(...data.items.map((item) => item.id));
+    pageSizes.push(data.items.length);
+    cursor = data.nextCursor;
+    if (!cursor) return { ids, pageSizes };
+  }
+  throw new Error('페이지 순회가 끝나지 않았습니다.');
 }
 
 // Mock cloudflare:workers so app/api routes import our mockEnv
@@ -245,9 +320,9 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       const res = await getOrders(yjStaffReq);
       expect(res.status).toBe(200);
       const data = (await res.json()) as OrdersResponse;
-      expect(data.orders).toBeDefined();
+      expect(data.items).toBeDefined();
 
-      const shopIds = data.orders.map((o) => o.shopId);
+      const shopIds = data.items.map((o) => o.shopId);
       expect(shopIds).toContain('yongjeon');
       expect(shopIds).not.toContain('jayang');
     });
@@ -396,7 +471,7 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       const ordersRes = await getOrders(ordersReq);
       expect(ordersRes.status).toBe(200);
       const ordersData = (await ordersRes.json()) as OrdersResponse;
-      const approvedOrder = ordersData.orders.find((o) => o.customerName === rawCustomerName);
+      const approvedOrder = ordersData.items.find((o) => o.customerName === rawCustomerName);
       expect(approvedOrder).toBeDefined();
       expect(approvedOrder!.customerName).toBe('홍길동');
 
@@ -559,78 +634,135 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
     });
   });
 
-  // Scenario 8: orders LIMIT 200 잘림 감지 (total 및 truncated)
-  describe('시나리오 8: orders LIMIT 200 잘림 감지 (total 및 truncated)', () => {
-    const clearAllOrders = async () => {
-      await d1.prepare(`DELETE FROM payments WHERE service_order_id IN (SELECT id FROM service_orders WHERE organization_id = ?1)`).bind(ORGANIZATION_ID).run();
-      await d1.prepare(`DELETE FROM service_items WHERE service_order_id IN (SELECT id FROM service_orders WHERE organization_id = ?1)`).bind(ORGANIZATION_ID).run();
-      await d1.prepare(`DELETE FROM service_orders WHERE organization_id = ?1`).bind(ORGANIZATION_ID).run();
-    };
-
-    it('201건 이상을 넣고 GET /api/orders 호출 시 total이 실제 건수(205)와 일치하고 truncated: true가 반환된다', async () => {
-      const { GET: getOrders } = await import('../app/api/orders/route');
+  // Scenario 8: orders 커서 페이지네이션
+  describe('시나리오 8: orders 커서 페이지네이션', () => {
+    it('205건(같은 created_at 3건씩 묶음)을 limit=50으로 순회하면 누락·중복 0건이다', async () => {
       const now = Date.now();
-
-      // 기존 주문 초기화
       await clearAllOrders();
 
-      // 205건 대량 삽입 (LIMIT 200 초과)
-      const stmts = [];
+      // created_at을 3건씩 같게 만들어 50건 페이지 경계가 동일 시각 묶음 한가운데에 걸리게 한다
+      const seeded: SeedOrder[] = [];
       for (let i = 1; i <= 205; i++) {
-        stmts.push(
-          d1.prepare(
-            `INSERT INTO service_orders (id, organization_id, shop_id, shop_certainty, service_type, status, total_amount, created_at, updated_at)
-             VALUES (?, ?, 'yongjeon', 'confirmed', 'regular', 'approved', 10000, ?, ?)`,
-          ).bind(`ord_bulk_${i}`, ORGANIZATION_ID, now + i, now + i),
-        );
+        seeded.push({
+          id: `ord_bulk_${String(i).padStart(3, '0')}`,
+          createdAt: now + Math.floor(i / 3),
+        });
       }
-      await d1.batch(stmts);
+      await insertOrders(seeded);
 
-      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
-      const req = new Request('http://localhost:5173/api/orders', {
-        headers: { Cookie: adminCookie },
-      });
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const { ids, pageSizes } = await traverseAllOrders(adminCookie, 'limit=50');
 
-      const res = await getOrders(req);
-      expect(res.status).toBe(200);
-      const data = (await res.json()) as OrdersResponse;
-
-      expect(data.orders).toHaveLength(200);
-      expect(data.total).toBe(205);
-      expect(data.truncated).toBe(true);
+      expect(pageSizes).toEqual([50, 50, 50, 50, 5]);
+      expect(ids).toHaveLength(205);
+      expect(new Set(ids).size).toBe(205);
+      expect([...ids].sort()).toEqual(seeded.map((order) => order.id).sort());
     });
 
-    it('200건 이하(150건)일 때 total이 150이고 truncated: false가 반환된다', async () => {
-      const { GET: getOrders } = await import('../app/api/orders/route');
-      const now = Date.now();
-
-      // 기존 주문 초기화
+    it('created_at이 모두 같은 7건을 limit=3으로 순회해도 경계 누락 없이 id 내림차순이다', async () => {
+      const sameTime = Date.now();
       await clearAllOrders();
 
-      // 150건 삽입 (LIMIT 200 이하)
-      const stmts = [];
-      for (let i = 1; i <= 150; i++) {
-        stmts.push(
-          d1.prepare(
-            `INSERT INTO service_orders (id, organization_id, shop_id, shop_certainty, service_type, status, total_amount, created_at, updated_at)
-             VALUES (?, ?, 'yongjeon', 'confirmed', 'regular', 'approved', 10000, ?, ?)`,
-          ).bind(`ord_sub200_${i}`, ORGANIZATION_ID, now + i, now + i),
-        );
+      const seeded = Array.from({ length: 7 }, (_, index) => ({
+        id: `ord_tie_${index + 1}`,
+        createdAt: sameTime,
+      }));
+      await insertOrders(seeded);
+
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const { ids, pageSizes } = await traverseAllOrders(adminCookie, 'limit=3');
+
+      expect(pageSizes).toEqual([3, 3, 1]);
+      expect(ids).toEqual([
+        'ord_tie_7',
+        'ord_tie_6',
+        'ord_tie_5',
+        'ord_tie_4',
+        'ord_tie_3',
+        'ord_tie_2',
+        'ord_tie_1',
+      ]);
+    });
+
+    it('limit 미지정은 50건, 0·음수는 1건, 101 이상은 100건으로 보정한다', async () => {
+      const now = Date.now();
+      await clearAllOrders();
+      await insertOrders(
+        Array.from({ length: 120 }, (_, index) => ({
+          id: `ord_limit_${index + 1}`,
+          createdAt: now + index,
+        })),
+      );
+
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const cases: Array<[string, number]> = [
+        ['', 50],
+        ['limit=0', 1],
+        ['limit=-7', 1],
+        ['limit=101', 100],
+        ['limit=abc', 50],
+      ];
+      for (const [query, expected] of cases) {
+        const res = await fetchOrdersPage(adminCookie, query);
+        expect(res.status).toBe(200);
+        const data = (await res.json()) as OrdersResponse;
+        expect(data.items, query).toHaveLength(expected);
+        expect(data.nextCursor, query).not.toBeNull();
       }
-      await d1.batch(stmts);
+    });
 
-      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
-      const req = new Request('http://localhost:5173/api/orders', {
-        headers: { Cookie: adminCookie },
-      });
+    it('잘못된 cursor·날짜·상태 파라미터는 400을 반환한다', async () => {
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      for (const query of [
+        'cursor=invalid!!',
+        'from=2026-13-01',
+        'from=2026-09-30&to=2026-09-01',
+        'status=deleted',
+      ]) {
+        const res = await fetchOrdersPage(adminCookie, query);
+        expect(res.status, query).toBe(400);
+      }
+    });
 
-      const res = await getOrders(req);
-      expect(res.status).toBe(200);
+    it('기간 필터는 정비일이 없으면 created_at의 한국 시간 날짜로 판단한다', async () => {
+      await clearAllOrders();
+      await insertOrders([
+        // UTC 2026-09-28 00:30 = KST 2026-09-28 09:30
+        { id: 'ord_kst_utc0030', createdAt: Date.UTC(2026, 8, 28, 0, 30), serviceDate: null },
+        // UTC 2026-09-27 15:30 = KST 2026-09-28 00:30 (UTC 날짜로는 27일)
+        { id: 'ord_kst_utc1530', createdAt: Date.UTC(2026, 8, 27, 15, 30), serviceDate: null },
+        // 정비일이 있으면 created_at과 무관하게 정비일 기준
+        { id: 'ord_kst_service', createdAt: Date.UTC(2026, 8, 28, 3, 0), serviceDate: '2026-09-20' },
+      ]);
+
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const idsFor = async (query: string) => {
+        const res = await fetchOrdersPage(adminCookie, query);
+        expect(res.status).toBe(200);
+        return ((await res.json()) as OrdersResponse).items.map((item) => item.id).sort();
+      };
+
+      expect(await idsFor('from=2026-09-28&to=2026-09-28')).toEqual([
+        'ord_kst_utc0030',
+        'ord_kst_utc1530',
+      ]);
+      expect(await idsFor('from=2026-09-27&to=2026-09-27')).toEqual([]);
+      expect(await idsFor('from=2026-09-20&to=2026-09-20')).toEqual(['ord_kst_service']);
+    });
+
+    it('status 필터는 해당 상태 전표만 반환한다', async () => {
+      const now = Date.now();
+      await clearAllOrders();
+      await insertOrders([
+        { id: 'ord_status_approved', createdAt: now + 2, status: 'approved' },
+        { id: 'ord_status_review', createdAt: now + 1, status: 'review' },
+      ]);
+
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const res = await fetchOrdersPage(adminCookie, 'status=review');
       const data = (await res.json()) as OrdersResponse;
-
-      expect(data.orders).toHaveLength(150);
-      expect(data.total).toBe(150);
-      expect(data.truncated).toBe(false);
+      expect(data.items.map((item) => item.id)).toEqual(['ord_status_review']);
+      expect(data.nextCursor).toBeNull();
     });
 
     it('child 데이터를 주문별로 매핑하고 다른 organization/shop 행을 제외한다', async () => {
@@ -765,8 +897,8 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
 
       expect(res.status).toBe(200);
       const data = (await res.json()) as OrdersResponse;
-      const populatedOrder = data.orders.find((order) => order.id === 'ord_child_a');
-      const emptyOrder = data.orders.find(
+      const populatedOrder = data.items.find((order) => order.id === 'ord_child_a');
+      const emptyOrder = data.items.find(
         (order) => order.id === 'ord_child_empty',
       );
 
@@ -790,7 +922,7 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       expect(emptyOrder?.payments).toEqual([]);
     });
 
-    it('지점 권한이 다른 사용자의 total이 자기 지점 건수만 센다 (타 지점 건수 누출 방지)', async () => {
+    it('지점 권한이 다른 사용자는 자기 지점 전표만 받고 권한 밖 shopId는 빈 결과다 (타 지점 누출 방지)', async () => {
       const { GET: getOrders } = await import('../app/api/orders/route');
       const now = Date.now();
 
@@ -827,11 +959,114 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       expect(yjRes.status).toBe(200);
       const yjData = (await yjRes.json()) as OrdersResponse;
 
-      // 전체 15건 중 자기 지점(용전 10건)만 total로 계산되어야 함
-      expect(yjData.total).toBe(10);
-      expect(yjData.orders).toHaveLength(10);
-      expect(yjData.truncated).toBe(false);
-      expect(yjData.orders.every((o) => o.shopId === 'yongjeon')).toBe(true);
+      // 전체 15건 중 자기 지점(용전 10건)만 반환되어야 함
+      expect(yjData.items).toHaveLength(10);
+      expect(yjData.nextCursor).toBeNull();
+      expect(yjData.items.every((o) => o.shopId === 'yongjeon')).toBe(true);
+
+      // 권한 없는 지점(자양)을 shopId로 지정해도 빈 결과
+      const blockedRes = await fetchOrdersPage(yjCookie, 'shopId=jayang');
+      expect(blockedRes.status).toBe(200);
+      const blockedData = (await blockedRes.json()) as OrdersResponse;
+      expect(blockedData.items).toEqual([]);
+      expect(blockedData.nextCursor).toBeNull();
+
+      // 커서 페이지를 넘겨도 타 지점 전표가 섞이지 않는다
+      const pagedYj = await traverseAllOrders(yjCookie, 'limit=3');
+      expect(pagedYj.ids).toHaveLength(10);
+      expect(pagedYj.ids.every((id) => id.startsWith('ord_scope_yj_'))).toBe(true);
+
+      // 관리자의 지점 필터는 해당 지점만 반환
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const jayangRes = await fetchOrdersPage(adminCookie, 'shopId=jayang');
+      const jayangData = (await jayangRes.json()) as OrdersResponse;
+      expect(jayangData.items).toHaveLength(5);
+      expect(jayangData.items.every((o) => o.shopId === 'jayang')).toBe(true);
+    });
+  });
+
+  // Scenario 9: dashboard paymentBreakdown·exportableOrders 전체 기준 집계
+  describe('시나리오 9: 대시보드 결제수단 합계는 목록 페이지와 무관하게 전체 기준이다', () => {
+    it('승인 건 결제를 수단별로 전체 집계하고 3종 외 값은 other, 음수는 상쇄한다', async () => {
+      const { GET: getDashboard } = await import('../app/api/dashboard/route');
+      const now = Date.now();
+      await clearAllOrders();
+
+      // 승인 60건(카드 1,000원씩) — 목록 첫 페이지(limit=10)보다 많다
+      const approved: SeedOrder[] = Array.from({ length: 60 }, (_, index) => ({
+        id: `ord_pay_${index + 1}`,
+        createdAt: now + index,
+        totalAmount: 1000,
+      }));
+      await insertOrders([
+        ...approved,
+        { id: 'ord_pay_mixed', createdAt: now + 100, totalAmount: 0 },
+        { id: 'ord_pay_review', createdAt: now + 101, status: 'review', totalAmount: 9999 },
+        { id: 'ord_pay_jayang', shopId: 'jayang', createdAt: now + 102, totalAmount: 700 },
+      ]);
+
+      const payment = (id: string, orderId: string, method: string, amount: number, shopId = 'yongjeon') =>
+        d1
+          .prepare(
+            `INSERT INTO payments
+               (id, organization_id, shop_id, service_order_id, method, amount, paid_at, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?7, ?7)`,
+          )
+          .bind(id, ORGANIZATION_ID, shopId, orderId, method, amount, now);
+
+      await d1.batch([
+        ...approved.map((order) => payment(`p_${order.id}`, order.id, 'card', 1000)),
+        payment('p_mixed_cash', 'ord_pay_mixed', 'cash', 3000),
+        payment('p_mixed_transfer', 'ord_pay_mixed', 'transfer', 2000),
+        payment('p_mixed_rental', 'ord_pay_mixed', 'rental_billing', 4000),
+        payment('p_mixed_other', 'ord_pay_mixed', 'other', 600),
+        payment('p_mixed_unknown', 'ord_pay_mixed', 'mystery_method', 400),
+        payment('p_mixed_negative', 'ord_pay_mixed', 'card', -500),
+        payment('p_review_card', 'ord_pay_review', 'card', 9999),
+        payment('p_jayang_cash', 'ord_pay_jayang', 'cash', 700, 'jayang'),
+      ]);
+
+      const adminCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+
+      // 목록은 첫 페이지 10건만 받지만 집계는 영향을 받지 않아야 한다
+      const pageRes = await fetchOrdersPage(adminCookie, 'limit=10');
+      expect(((await pageRes.json()) as OrdersResponse).items).toHaveLength(10);
+
+      const res = await getDashboard(
+        new Request('http://localhost:5173/api/dashboard', {
+          headers: { Cookie: adminCookie },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as DashboardResponse;
+
+      expect(data.paymentBreakdown).toEqual({
+        card: 60 * 1000 - 500,
+        cash: 3000 + 700,
+        transfer: 2000,
+        rentalBilling: 4000,
+        other: 600 + 400,
+      });
+      // 승인 62건 (review 1건 제외), 관리자는 전 지점 내보내기 가능
+      expect(data.totalOrders).toBe(62);
+      expect(data.exportableOrders).toBe(62);
+    });
+
+    it('지점 직원은 자기 지점 결제만 집계된다', async () => {
+      const { GET: getDashboard } = await import('../app/api/dashboard/route');
+      const yjCookie = await createAuthCookie('user:ext_yj_staff', 'yongjeon_staff@example.com');
+
+      const res = await getDashboard(
+        new Request('http://localhost:5173/api/dashboard', {
+          headers: { Cookie: yjCookie },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as DashboardResponse;
+
+      // 이전 테스트 데이터 중 자양 현금 700원은 제외
+      expect(data.paymentBreakdown.cash).toBe(3000);
+      expect(data.totalOrders).toBe(61);
     });
   });
 });
