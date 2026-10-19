@@ -29,6 +29,7 @@ import {
   isVoiceFieldUncertain,
   mergeVoiceNotes,
   normalizeVoiceDraftResponse,
+  resolveVoiceDisabledReason,
   safeVoiceErrorMessage,
   voiceDraftOrderReference,
   voiceDraftToForm,
@@ -351,7 +352,8 @@ export function ManualOrderModal({
       !requestVehicleId
     ) {
       setVoiceError(
-        '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.',
+        voiceDisabledReason ??
+          '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.',
       );
       return;
     }
@@ -626,6 +628,9 @@ export function ManualOrderModal({
     setSelectedVehicle(cand);
     setIsNewVehicle(false);
     setCustomPlate(cand.fullPlate);
+    // 차량은 소속 지점 범위에서만 조회·저장된다. 지점을 맞추지 않으면 Voice가 잠기고
+    // 저장도 서버에서 404(지정된 차량을 찾을 수 없습니다)로 실패한다.
+    if (cand.shopId) setShopId(cand.shopId);
     setStep('entry');
   };
 
@@ -786,6 +791,15 @@ export function ManualOrderModal({
   const voiceCanRecord = canRecordVoice({
     vehicleId: selectedVehicle?.vehicleId,
     vehicleShopId: selectedVehicle?.shopId,
+    shopId,
+    isNewVehicle,
+    isBusy: voiceBusy,
+  });
+  // 원인을 밝히지 않으면 사용자는 지점 불일치를 차량 미선택으로 오해해 조회를 반복한다.
+  const voiceDisabledReason = resolveVoiceDisabledReason({
+    vehicleId: selectedVehicle?.vehicleId,
+    vehicleShopId: selectedVehicle?.shopId,
+    vehicleShopName: selectedVehicle?.shopName,
     shopId,
     isNewVehicle,
     isBusy: voiceBusy,
@@ -1355,10 +1369,8 @@ export function ManualOrderModal({
                       <Spinner className="h-3.5 w-3.5" />
                       {VOICE_STATE_LABELS[voiceUiState]}
                     </span>
-                  ) : !voiceCanRecord && voiceUiState !== 'recording' ? (
-                    <span>
-                      번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.
-                    </span>
+                  ) : voiceDisabledReason && voiceUiState !== 'recording' ? (
+                    <span>{voiceDisabledReason}</span>
                   ) : voiceMode === 'hold' ? (
                     <span>버튼을 누른 채 말하고 손을 떼면 처리합니다.</span>
                   ) : (

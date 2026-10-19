@@ -394,9 +394,15 @@ describe('POST /api/voice/work-order-draft audio and provider errors', () => {
 
   it('STT API key 미설정을 503으로 매핑하고 외부 호출하지 않는다', async () => {
     runtime.OPENAI_API_KEY = undefined;
-    const fetchImpl = vi.fn(defaultFetch) as typeof fetch;
-    await expectError(await run({ fetchImpl }), 503, 'VOICE_NOT_CONFIGURED');
-    expect(fetchImpl).not.toHaveBeenCalled();
+    const savedEnv = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    try {
+      const fetchImpl = vi.fn(defaultFetch) as typeof fetch;
+      await expectError(await run({ fetchImpl }), 503, 'VOICE_NOT_CONFIGURED');
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      if (savedEnv !== undefined) process.env.OPENAI_API_KEY = savedEnv;
+    }
   });
 
   it('extractor upstream 오류를 502로 매핑한다', async () => {

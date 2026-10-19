@@ -6,6 +6,7 @@ import {
   isVoiceFieldUncertain,
   mergeVoiceNotes,
   normalizeVoiceDraftResponse,
+  resolveVoiceDisabledReason,
   safeVoiceErrorMessage,
   voiceDraftOrderReference,
   voiceDraftToForm,
@@ -335,6 +336,99 @@ describe('C7 vehicle, response, and form boundaries', () => {
         isBusy: false,
       }),
     ).toBe(true);
+  });
+
+  it('녹음 가능하면 비활성 사유를 만들지 않는다', () => {
+    expect(
+      resolveVoiceDisabledReason({
+        vehicleId: 'vehicle:test',
+        vehicleShopId: 'yongjeon',
+        vehicleShopName: '진바이크 용전센터',
+        shopId: 'yongjeon',
+        isNewVehicle: false,
+        isBusy: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('차량 미선택 비활성 사유는 차량 선택을 안내한다', () => {
+    const reason = resolveVoiceDisabledReason({
+      vehicleId: null,
+      vehicleShopId: null,
+      shopId: 'yongjeon',
+      isNewVehicle: false,
+      isBusy: false,
+    });
+    expect(reason).toContain('차량을 직접 선택');
+    expect(reason).not.toContain('지점');
+  });
+
+  it('신규 차량 비활성 사유는 기존 차량 선택을 안내한다', () => {
+    const reason = resolveVoiceDisabledReason({
+      vehicleId: null,
+      vehicleShopId: null,
+      shopId: 'yongjeon',
+      isNewVehicle: true,
+      isBusy: false,
+    });
+    expect(reason).toContain('신규 등록 차량');
+    expect(reason).toContain('기존 차량');
+  });
+
+  it('지점 불일치 비활성 사유는 차량 소속 지점명과 조치를 알려준다', () => {
+    const reason = resolveVoiceDisabledReason({
+      vehicleId: 'vehicle:test',
+      vehicleShopId: 'jayang',
+      vehicleShopName: '코아바이크 자양센터',
+      shopId: 'yongjeon',
+      isNewVehicle: false,
+      isBusy: false,
+    });
+    expect(reason).toContain('코아바이크 자양센터');
+    expect(reason).toContain('정비 지점');
+    expect(reason).not.toContain('차량을 직접 선택');
+  });
+
+  it('지점명이 없으면 지점 불일치 사유를 일반 문구로 대체한다', () => {
+    const reason = resolveVoiceDisabledReason({
+      vehicleId: 'vehicle:test',
+      vehicleShopId: 'jayang',
+      vehicleShopName: null,
+      shopId: 'yongjeon',
+      isNewVehicle: false,
+      isBusy: false,
+    });
+    expect(reason).toContain('다른 지점');
+    expect(reason).not.toContain('null');
+  });
+
+  it('처리 중 비활성 사유는 지점 불일치로 오인되지 않는다', () => {
+    const reason = resolveVoiceDisabledReason({
+      vehicleId: 'vehicle:test',
+      vehicleShopId: 'yongjeon',
+      vehicleShopName: '진바이크 용전센터',
+      shopId: 'yongjeon',
+      isNewVehicle: false,
+      isBusy: true,
+    });
+    expect(reason).toContain('음성 처리가 끝난 뒤에');
+    expect(reason).not.toContain('지점');
+  });
+
+  it('비활성 사유는 canRecordVoice 판정과 어긋나지 않는다', () => {
+    const cases = [
+      { vehicleId: 'vehicle:test', vehicleShopId: 'yongjeon', isNewVehicle: false, isBusy: false },
+      { vehicleId: null, vehicleShopId: null, isNewVehicle: false, isBusy: false },
+      { vehicleId: 'vehicle:test', vehicleShopId: 'jayang', isNewVehicle: false, isBusy: false },
+      { vehicleId: 'vehicle:test', vehicleShopId: 'yongjeon', isNewVehicle: true, isBusy: false },
+      { vehicleId: 'vehicle:test', vehicleShopId: 'yongjeon', isNewVehicle: false, isBusy: true },
+    ];
+    for (const partial of cases) {
+      const input = { ...partial, shopId: 'yongjeon' };
+      expect(resolveVoiceDisabledReason(input) === null).toBe(
+        canRecordVoice(input),
+      );
+    }
   });
 
   it('FormData에 명시적 shopId, vehicleId, audio, duration을 넣는다', () => {

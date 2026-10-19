@@ -123,6 +123,29 @@ export function canRecordVoice(input: {
   );
 }
 
+/**
+ * canRecordVoice가 거짓인 원인을 사용자 문구로 되돌린다.
+ * canRecordVoice와 같은 입력을 받아 조건 순서가 어긋나지 않게 한다.
+ */
+export function resolveVoiceDisabledReason(input: {
+  vehicleId?: string | null;
+  vehicleShopId?: string | null;
+  vehicleShopName?: string | null;
+  shopId: string;
+  isNewVehicle: boolean;
+  isBusy: boolean;
+}): string | null {
+  if (canRecordVoice(input)) return null;
+  if (input.isBusy) return '음성 처리가 끝난 뒤에 다시 녹음할 수 있습니다.';
+  if (input.isNewVehicle) {
+    return '신규 등록 차량은 음성 입력을 쓸 수 없습니다. 번호판을 조회해 기존 차량을 선택하세요.';
+  }
+  if (!input.vehicleId) {
+    return '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.';
+  }
+  return `선택한 차량은 ${input.vehicleShopName || '다른 지점'} 소속입니다. 아래 [정비 지점]을 해당 지점으로 바꾸면 음성 입력이 열립니다.`;
+}
+
 export function isCurrentVoiceRequest(input: {
   requestGeneration: number;
   currentGeneration: number;

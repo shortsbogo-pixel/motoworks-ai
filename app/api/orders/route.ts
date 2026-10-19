@@ -623,33 +623,39 @@ export async function POST(request: Request) {
       throw new HttpError(400, 'paymentAmount는 주문 합계를 초과할 수 없습니다.');
     }
 
-    const idempotencyFingerprint = await sha256Hex(
-      JSON.stringify({
-        shopId,
-        serviceDate,
-        serviceType,
-        vehicleRef: body.vehicleId?.trim()
-          ? { vehicleId: body.vehicleId.trim() }
+    const idempotencyPayload = JSON.stringify({
+      shopId,
+      serviceDate,
+      serviceType,
+      vehicleRef: body.vehicleId?.trim()
+        ? { vehicleId: body.vehicleId.trim() }
+        : {
+            plateText: body.plateText?.trim() || '',
+            vehicleModel: body.vehicleModel?.trim() || '차종 미확인',
+          },
+      customerRef: body.customerId?.trim()
+        ? { customerId: body.customerId.trim() }
+        : body.vehicleId?.trim()
+          ? { fromVehicle: true }
           : {
-              plateText: body.plateText?.trim() || '',
-              vehicleModel: body.vehicleModel?.trim() || '차종 미확인',
+              customerName: body.customerName?.trim() || '현장 수기접수 고객',
+              phone: body.phone?.trim() || '',
             },
-        customerRef: body.customerId?.trim()
-          ? { customerId: body.customerId.trim() }
-          : body.vehicleId?.trim()
-            ? { fromVehicle: true }
-            : {
-                customerName: body.customerName?.trim() || '현장 수기접수 고객',
-                phone: body.phone?.trim() || '',
-              },
-        items,
-        paymentMethod,
-        paymentAmount,
-        paymentNote: body.paymentNote?.trim() || null,
-        requestImmediateApproval: isApproved,
-        voiceDraftId: voiceDraftReference?.draftId ?? null,
-        voiceDraftVersion: voiceDraftReference?.draftVersion ?? null,
-      }),
+      items,
+      paymentMethod,
+      paymentAmount,
+      paymentNote: body.paymentNote?.trim() || null,
+      requestImmediateApproval: isApproved,
+      voiceDraftId: voiceDraftReference?.draftId ?? null,
+      voiceDraftVersion: voiceDraftReference?.draftVersion ?? null,
+    });
+
+    // payload에 원문 번호판·고객명·전화번호가 포함되므로 평문 SHA-256은 탐색공간이
+    // 좁은 값에 대해 역산 가능하다. assertServerEnvironment(위)가 PLATE_HASH_SECRET을
+    // 이미 보장하므로 서버 시크릿 기반 HMAC으로 계산한다. (가드 10)
+    const idempotencyFingerprint = await hashPlateDigits(
+      idempotencyPayload,
+      runtime.PLATE_HASH_SECRET || process.env.PLATE_HASH_SECRET || '',
     );
 
     const findExistingOrder = () =>
@@ -662,10 +668,18 @@ export async function POST(request: Request) {
         .bind(ORGANIZATION_ID, shopId, idempotencyKey)
         .first<ExistingOrderRow>();
 
-    const assertMatchingIdempotency = (existing: ExistingOrderRow) => {
-      const fingerprintMatches =
+    const assertMatchingIdempotency = async (existing: ExistingOrderRow) => {
+      let fingerprintMatches =
         existing.idempotency_fingerprint === idempotencyFingerprint ||
         (!voiceDraftReference && existing.idempotency_fingerprint === null);
+      // HMAC 전환(가드 10) 이전에 평문 SHA-256으로 저장된 행과의 재시도 호환.
+      // 신규 저장은 항상 HMAC이며, 이 비교는 불일치한 기존 행이 있을 때만 수행한다.
+      // 전환 배포 이전 주문이 재시도 창을 모두 벗어나면 이 분기를 제거할 수 있다.
+      if (!fingerprintMatches && existing.idempotency_fingerprint !== null) {
+        fingerprintMatches =
+          existing.idempotency_fingerprint ===
+          (await sha256Hex(idempotencyPayload));
+      }
       const voiceReferenceMatches = voiceDraftReference
         ? existing.source_voice_draft_id === voiceDraftReference.draftId &&
           existing.source_voice_draft_version === voiceDraftReference.draftVersion
@@ -680,7 +694,7 @@ export async function POST(request: Request) {
 
     const existingBeforeWrite = await findExistingOrder();
     if (existingBeforeWrite) {
-      assertMatchingIdempotency(existingBeforeWrite);
+      await assertMatchingIdempotency(existingBeforeWrite);
       return existingOrderResponse(existingBeforeWrite, idempotencyKey);
     }
 
@@ -912,7 +926,7 @@ export async function POST(request: Request) {
       // 에러 문자열에 의존하지 않고, 먼저 동일 idempotency 요청의 완료 여부를 확인한다.
       const existing = await findExistingOrder();
       if (existing) {
-        assertMatchingIdempotency(existing);
+        await assertMatchingIdempotency(existing);
         return existingOrderResponse(existing, idempotencyKey);
       }
       if (voiceDraftReference) {

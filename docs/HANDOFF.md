@@ -209,7 +209,7 @@ cf8b8e1 feat: implement manual on-site intake with D1 idempotency
    - 수정: `lib/domain.ts` `parseApprovedAmount()` — 음수 기호(`-` `−` `－`) 포함 또는 1억 원 초과면 거절, 빈 값은 기존대로 0원. 라우트는 batch 실행 전에 400 반환 → 검수 작업은 `pending` 유지, 아무것도 저장 안 됨
    - 테스트: `tests/domain.test.ts` "검수 승인 금액 판정" 4건, `tests/api_integration.test.ts` 시나리오 10 (거절 시 저장 0건, 양수로 수정하면 승인)
    - 남은 것:
-     - **이미 저장된 음수 데이터**는 원격 D1에서 사용자가 직접 확인 필요: `SELECT COUNT(*) FROM service_orders WHERE total_amount < 0;` / `SELECT COUNT(*) FROM payments WHERE amount < 0;`
+     - **이미 저장된 음수 데이터: 0건 (2026-09-30 운영 D1 `motoworks-db` 읽기 전용 조회, 사용자 승인)** — `service_orders.total_amount`·`payments.amount`·`service_items.amount`·`receivables(outstanding_amount, base_price)` 음수 모두 0. 당시 전체 전표 2건·결제 2건
      - `lib/gemini.ts:271` 같은 정규식 — 검수 화면 표시용 금액과 "0원 정비" 집계에만 쓰이고 저장되지 않음. 음수는 승인 시점에 서버가 차단
      - 소수점 표기(`7.5만원` → 점이 지워져 `75`)는 여전히 오판. 천 단위 `.` 구분(`75.000`)과 구별 불가라 정책 결정 필요
      - 두 금액이 한 칸에 병기되면(`75,000원 / 30,000원`) 숫자가 이어붙어 상한 초과로 거절됨 — 의도된 차단

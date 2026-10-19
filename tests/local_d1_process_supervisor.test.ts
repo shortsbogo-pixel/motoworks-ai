@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,12 +21,19 @@ import {
   createIdentityRegistry,
   chooseCleanup,
   createRestrictedEnvironment,
+  createSnapshotHelperTransport,
+  decodeSnapshotMarkerTransport,
+  evaluateSnapshotCleanupContract,
+  renderSnapshotCleanupPowerShellSource,
   runBoundedPowerShellJson,
+  snapshotCleanupContractOperationIds,
   superviseProcess,
+  validateSnapshotCleanupPowerShellSource,
   waitForDirectChildClose,
 } from '../scripts/local-d1-process-supervisor.mjs';
 
 const token = `motoworks-h11-${process.pid}`;
+const SNAPSHOT_MARKERS: [string, string] = ['repository-marker', 'canonical-marker'];
 const childDirectory = fs.mkdtempSync(path.join(os.tmpdir(), `${token}-`));
 const children = new Set<ChildProcess>();
 let sequence = 0;
@@ -484,6 +492,243 @@ describe('local D1 async process supervisor security', () => {
     expect(environment).not.toHaveProperty('NODE_OPTIONS');
   });
 
+  describe('encoded snapshot marker transport', () => {
+    const repositoryEnvironmentName = 'MOTOWORKS_SNAPSHOT_REPO_MARKER_B64';
+    const canonicalEnvironmentName = 'MOTOWORKS_SNAPSHOT_STATE_MARKER_B64';
+
+    it('uses one fixed UTF-16LE EncodedCommand with no trailing marker arguments or BOM', () => {
+      const environment = createRestrictedEnvironment({ PATH: 'safe', SystemRoot: 'safe-root' } as unknown as NodeJS.ProcessEnv);
+      const first = createSnapshotHelperTransport(['repository one', 'state one'], environment);
+      const second = createSnapshotHelperTransport(['저장소 two', 'state two'], environment);
+      expect(first.args).toHaveLength(4);
+      expect(first.args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand']);
+      expect(first.args[3]).toBe(second.args[3]);
+      expect(createHash('sha256').update(first.args[3]).digest('hex'))
+        .toBe(createHash('sha256').update(second.args[3]).digest('hex'));
+      const source = Buffer.from(first.args[3], 'base64').toString('utf16le');
+      expect(source.charCodeAt(0)).not.toBe(0xFEFF);
+      expect(source).not.toContain('-Command');
+      expect(source).not.toMatch(/\$args\s*\[/i);
+      expect(source).not.toContain('repository one');
+      expect(source).not.toContain('state one');
+      expect(first.args.join(' ')).not.toContain('repository one');
+      expect(first.args.join(' ')).not.toContain('state one');
+    });
+
+    it('adds exactly two canonical marker variables after removing case variants', () => {
+      const base = { ...createRestrictedEnvironment({ PATH: 'safe', SystemRoot: 'safe-root' } as unknown as NodeJS.ProcessEnv),
+        motoworks_snapshot_repo_marker_b64: 'stale', MOTOWORKS_SNAPSHOT_STATE_MARKER_B64: 'stale' };
+      const transport = createSnapshotHelperTransport(['repo', 'state'], base);
+      const markerKeys = Object.keys(transport.environment)
+        .filter((name) => name.toUpperCase().startsWith('MOTOWORKS_SNAPSHOT_'));
+      expect(markerKeys.sort()).toEqual([canonicalEnvironmentName, repositoryEnvironmentName].sort());
+      expect(decodeSnapshotMarkerTransport(transport.environment[repositoryEnvironmentName])).toBe('repo');
+      expect(decodeSnapshotMarkerTransport(transport.environment[canonicalEnvironmentName])).toBe('state');
+      expect(transport.environment).not.toHaveProperty('motoworks_snapshot_repo_marker_b64');
+      expect(createRestrictedEnvironment({
+        [repositoryEnvironmentName]: 'not-forwarded', [canonicalEnvironmentName]: 'not-forwarded',
+      } as unknown as NodeJS.ProcessEnv)).not.toHaveProperty(repositoryEnvironmentName);
+    });
+
+    it.each([
+      'path with spaces', '한글 경로', 'quote\'and"double', 'ampersand&semicolon;',
+      '(parentheses)[brackets]', 'hyphen-name', 'C:\\local\\state:path',
+      '$env:PATH; Write-Output injected', '`$(Get-Process)', 'emoji-🚗',
+    ])('round-trips marker data without changing the fixed source: %s', (marker) => {
+      const transport = createSnapshotHelperTransport([marker, `state-${marker}`], createRestrictedEnvironment());
+      expect(decodeSnapshotMarkerTransport(transport.environment[repositoryEnvironmentName])).toBe(marker);
+      expect(decodeSnapshotMarkerTransport(transport.environment[canonicalEnvironmentName])).toBe(`state-${marker}`);
+      expect(Buffer.from(transport.args[3], 'base64').toString('utf16le')).not.toContain(marker);
+    });
+
+    it.each([
+      null, undefined, '', 'nul\0value', 'line\rreturn', 'line\nfeed', '\u007f', '\u0085',
+      '\u2028', '\u2029', 'x'.repeat(4_097), '\uD800', '\uDC00',
+    ])('rejects invalid marker data before spawn without exposing it: %#', async (marker) => {
+      const spawnImplementation = vi.fn();
+      const error = await runBoundedPowerShellJson([marker, 'state-marker'], createRestrictedEnvironment(),
+        Date.now() + 500, spawnImplementation).catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
+        message: 'Local D1 process failed' });
+      expect(spawnImplementation).not.toHaveBeenCalled();
+      const renderedMarker = typeof marker === 'string' ? marker : String(marker);
+      if (renderedMarker.length > 0) expect(String(error)).not.toContain(renderedMarker);
+    });
+
+    it('rejects marker cardinality and unexpected transport arguments before building a command', () => {
+      expect(() => createSnapshotHelperTransport([], createRestrictedEnvironment())).toThrow();
+      expect(() => createSnapshotHelperTransport(['only-one'], createRestrictedEnvironment())).toThrow();
+      expect(() => createSnapshotHelperTransport(['one', 'two', 'three'], createRestrictedEnvironment())).toThrow();
+      expect(() => createSnapshotHelperTransport(['one', 'two'], createRestrictedEnvironment(), 'extra')).toThrow();
+    });
+
+    it.each([
+      'A===', 'abc', 'YW Jj', 'YWJj====', 'YWJj\n', 'A'.repeat(5_468),
+      Buffer.from([0xC3, 0x28]).toString('base64'), Buffer.from([0x00]).toString('base64'),
+    ])('rejects non-canonical or invalid UTF-8 marker Base64: %s', (encoded) => {
+      expect(() => decodeSnapshotMarkerTransport(encoded)).toThrow('Local D1 process failed');
+    });
+
+    it('keeps the fixed helper source responsible for removal, strict decoding, and marker comparisons', () => {
+      const transport = createSnapshotHelperTransport(SNAPSHOT_MARKERS, createRestrictedEnvironment());
+      const source = Buffer.from(transport.args[3], 'base64').toString('utf16le');
+      expect(source).toContain("GetEnvironmentVariable($repositoryEnvironmentName, 'Process')");
+      expect(source).toContain("SetEnvironmentVariable($repositoryEnvironmentName, $null, 'Process')");
+      expect(source).toContain("SetEnvironmentVariable($canonicalEnvironmentName, $null, 'Process')");
+      expect(source).toContain('[Convert]::FromBase64String($Encoded)');
+      expect(source).toContain('[System.Text.UTF8Encoding]::new($false, $true)');
+      expect(source).toContain('[Convert]::ToBase64String($bytes) -cne $Encoded');
+      expect(source).toContain('.CommandLine.Contains($repositoryMarker)');
+      expect(source).toContain('.CommandLine.Contains($canonicalMarker)');
+      expect(source).not.toMatch(/Invoke-Expression|iex\b/i);
+    });
+
+    function evaluateCleanup(faults: {
+      failedRemovals?: string[];
+      failedReads?: string[];
+      remaining?: string[];
+      rawFailure?: string;
+    } = {}) {
+      const calls: string[] = [];
+      let error: unknown;
+      try {
+        evaluateSnapshotCleanupContract({
+          remove(name: string) {
+            calls.push(name === repositoryEnvironmentName ? 'REMOVE_REPO' : 'REMOVE_STATE');
+            if (faults.failedRemovals?.includes(name)) throw new Error(faults.rawFailure ?? 'raw failure');
+          },
+          read(name: string) {
+            calls.push(name === repositoryEnvironmentName ? 'VERIFY_REPO' : 'VERIFY_STATE');
+            if (faults.failedReads?.includes(name)) throw new Error(faults.rawFailure ?? 'raw failure');
+            return faults.remaining?.includes(name) ? true : undefined;
+          },
+          aggregate() { calls.push('AGGREGATE_FAILURE'); },
+          decode() { calls.push('DECODE'); },
+          cim() { calls.push('CIM'); },
+        });
+      } catch (caught) { error = caught; }
+      return { calls, error };
+    }
+
+    it.each([
+      { failedRemovals: [repositoryEnvironmentName], label: 'first' },
+      { failedRemovals: [canonicalEnvironmentName], label: 'second' },
+      { failedRemovals: [repositoryEnvironmentName, canonicalEnvironmentName], label: 'both' },
+    ])('uses the production contract when $label removal fails', ({ failedRemovals }) => {
+      const result = evaluateCleanup({ failedRemovals });
+      expect(result.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
+        message: 'Local D1 process failed' });
+      expect(result.calls).toEqual([
+        'REMOVE_REPO', 'REMOVE_STATE', 'VERIFY_REPO', 'VERIFY_STATE', 'AGGREGATE_FAILURE',
+      ]);
+      expect(result.calls.filter((operation) => operation === 'REMOVE_REPO')).toHaveLength(1);
+      expect(result.calls.filter((operation) => operation === 'REMOVE_STATE')).toHaveLength(1);
+      expect(result.calls).not.toContain('DECODE');
+      expect(result.calls).not.toContain('CIM');
+    });
+
+    it('uses the production contract to check the second marker after the first verification fails', () => {
+      const result = evaluateCleanup({ failedReads: [repositoryEnvironmentName] });
+      expect(result.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
+        message: 'Local D1 process failed' });
+      expect(result.calls).toEqual([
+        'REMOVE_REPO', 'REMOVE_STATE', 'VERIFY_REPO', 'VERIFY_STATE', 'AGGREGATE_FAILURE',
+      ]);
+    });
+
+    it.each([repositoryEnvironmentName, canonicalEnvironmentName])(
+      'blocks decode and CIM through the production contract when %s remains', (remainingName) => {
+        const result = evaluateCleanup({ remaining: [remainingName] });
+        expect(result.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
+          message: 'Local D1 process failed' });
+        expect(result.calls).not.toContain('DECODE');
+        expect(result.calls).not.toContain('CIM');
+      },
+    );
+
+    it('does not expose marker data, encoded data, or raw adapter failures', () => {
+      const sensitiveMarker = 'synthetic-marker-private';
+      const encodedMarker = Buffer.from(sensitiveMarker).toString('base64');
+      const result = evaluateCleanup({ failedRemovals: [repositoryEnvironmentName],
+        rawFailure: `raw-${sensitiveMarker}-${encodedMarker}` });
+      expect(String(result.error)).toBe('LocalD1ProcessError: Local D1 process failed');
+      expect(JSON.stringify(result.error)).not.toContain(sensitiveMarker);
+      expect(JSON.stringify(result.error)).not.toContain(encodedMarker);
+    });
+
+    it('executes the immutable production contract in the declared normal order', () => {
+      const result = evaluateCleanup();
+      expect(result.error).toBeUndefined();
+      expect(result.calls).toEqual(snapshotCleanupContractOperationIds());
+    });
+
+    it('renders the exact production EncodedCommand from the immutable contract', () => {
+      const transport = createSnapshotHelperTransport(SNAPSHOT_MARKERS, createRestrictedEnvironment());
+      const source = Buffer.from(transport.args[3], 'base64').toString('utf16le');
+      expect(source).toBe(renderSnapshotCleanupPowerShellSource());
+      expect(validateSnapshotCleanupPowerShellSource(source))
+        .toEqual(snapshotCleanupContractOperationIds());
+      expect(transport.args.slice(4)).toEqual([]);
+    });
+
+    function mutateOperation(source: string, operation: string,
+      mutate: (body: string) => string) {
+      const begin = `# MOTOWORKS-SNAPSHOT-CONTRACT:${operation}:BEGIN\n`;
+      const end = `\n# MOTOWORKS-SNAPSHOT-CONTRACT:${operation}:END`;
+      const start = source.indexOf(begin);
+      const finish = source.indexOf(end, start + begin.length);
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(finish).toBeGreaterThan(start);
+      const body = source.slice(start + begin.length, finish);
+      const changed = mutate(body);
+      expect(changed).not.toBe(body);
+      return `${source.slice(0, start + begin.length)}${changed}${source.slice(finish)}`;
+    }
+
+    it('rejects structural regressions in every security-critical contract boundary', () => {
+      const source = renderSnapshotCleanupPowerShellSource();
+      const removeRepoRethrow = mutateOperation(source, 'REMOVE_REPO', (body) =>
+        body.replace('catch { $markerTransportFailed = $true }', "catch { throw 'stop' }"));
+      const removeStateDeleted = mutateOperation(source, 'REMOVE_STATE', () => '');
+      const verifyRepoRethrow = mutateOperation(source, 'VERIFY_REPO', (body) =>
+        body.replace('catch { $markerTransportFailed = $true }', "catch { throw 'stop' }"));
+      const aggregateDisabled = mutateOperation(source, 'AGGREGATE_FAILURE', (body) =>
+        body.replace('if ($markerTransportFailed)', 'if ($false)'));
+      const decodeEarly = source.replace(
+        /(# MOTOWORKS-SNAPSHOT-CONTRACT:AGGREGATE_FAILURE:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:AGGREGATE_FAILURE:END)\n(# MOTOWORKS-SNAPSHOT-CONTRACT:DECODE:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:DECODE:END)/,
+        '$2\n$1');
+      const cimEarly = source.replace(
+        /(# MOTOWORKS-SNAPSHOT-CONTRACT:REMOVE_REPO:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:REMOVE_REPO:END)\n([\s\S]*)(# MOTOWORKS-SNAPSHOT-CONTRACT:CIM:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:CIM:END)\n$/,
+        '$1\n$3\n$2');
+      for (const mutated of [removeRepoRethrow, removeStateDeleted, verifyRepoRethrow,
+        aggregateDisabled, decodeEarly, cimEarly]) {
+        expect(mutated).not.toBe(source);
+        expect(() => validateSnapshotCleanupPowerShellSource(mutated))
+          .toThrow('Local D1 process failed');
+      }
+    });
+
+    it('passes the fixed transport to fake spawn with safe stdio and no shell', async () => {
+      const helper = fakeHelper({ close: false });
+      const spawnImplementation = vi.fn((_executable: string, _args: readonly string[],
+        _options: Parameters<typeof spawn>[2]) => helper.child);
+      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+        Date.now() + 250, spawnImplementation as unknown as typeof spawn);
+      helper.stdout.end('[]'); helper.stderr.end();
+      helper.child.emit('exit', 0, null); helper.child.emit('close', 0, null);
+      await expect(result).resolves.toEqual([]);
+      const [, args, options] = spawnImplementation.mock.calls[0]!;
+      expect(args).toHaveLength(4);
+      expect(args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand']);
+      expect(options).toMatchObject({ shell: false, detached: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      expect(options).not.toHaveProperty('cwd');
+      expect(options?.env).toHaveProperty(repositoryEnvironmentName);
+      expect(options?.env).toHaveProperty(canonicalEnvironmentName);
+      expect(JSON.stringify(options?.env)).not.toContain('OPENAI_API_KEY');
+      expect(JSON.stringify(options?.env)).not.toContain('CLOUDFLARE_API_TOKEN');
+    });
+  });
+
   it('requires the exact fixed local query or apply argument vector', () => {
     const target = { wranglerBin: 'bin', databaseName: 'db', configPath: 'config', persistenceRoot: 'state' };
     const query = { id: 'PREFLIGHT_SCHEMA', sql: 'SELECT fixed' };
@@ -510,7 +755,7 @@ describe('local D1 async process supervisor security', () => {
     'waits for helper close after a %s error and returns only a sanitized failure', async (streamName) => {
       const helper = fakeHelper({ closeDelay: 45 });
       let settled = false;
-      const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
+      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
         Date.now() + 250, (() => helper.child) as typeof spawn).catch((error: unknown) => {
         settled = true;
         return error;
@@ -536,7 +781,7 @@ describe('local D1 async process supervisor security', () => {
   it('single-settles simultaneous helper stream errors after actual close', async () => {
     const helper = fakeHelper({ closeDelay: 35 });
     let settlements = 0;
-    const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       Date.now() + 250, (() => helper.child) as typeof spawn).catch((error: unknown) => {
       settlements += 1;
       return error;
@@ -557,7 +802,7 @@ describe('local D1 async process supervisor security', () => {
 
   it('preserves invalid JSON as QUERY_RESULT_INVALID after confirmed helper close', async () => {
     const helper = fakeHelper({ close: false });
-    const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       Date.now() + 200, (() => helper.child) as typeof spawn);
     helper.stdout.write('not-json');
     helper.stdout.end();
@@ -572,7 +817,7 @@ describe('local D1 async process supervisor security', () => {
   it('fails safely at the existing helper deadline when close is never observed', async () => {
     const helper = fakeHelper({ close: false });
     const startedAt = Date.now();
-    const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       startedAt + 120, (() => helper.child) as typeof spawn);
     helper.stdout.emit('error', new Error('private'));
     await expect(result).rejects.toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
@@ -638,8 +883,8 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
   function scenario(options: {
     output?: string;
     snapshot?: (call: number, root: ProcessRow, deadlineAt: number,
-      diagnostic: Parameters<typeof runBoundedPowerShellJson>[5],
-      firstObserved: Parameters<typeof runBoundedPowerShellJson>[6], snapshotStage: string) =>
+      diagnostic: Parameters<typeof runBoundedPowerShellJson>[4],
+      firstObserved: Parameters<typeof runBoundedPowerShellJson>[5], snapshotStage: string) =>
       ProcessRow[] | Promise<ProcessRow[]>;
     finish?: (child: ChildProcess, stdout: PassThrough, stderr: PassThrough) => void;
     timeoutMs?: number;
@@ -681,7 +926,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   async function helperFailure(nonzero: boolean) {
     const helper = fakeHelper({ close: false });
-    const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
     helper.stdout.end(nonzero ? '' : 'not-json');
     helper.stderr.end();
@@ -794,7 +1039,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
       firstObserved, snapshotStage) => {
       if (call === 2) {
         helper = fakeHelper({ closeDelay: 30 });
-        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
           firstObserved, snapshotStage);
         helper.stdout.emit('error', new Error('private helper first'));
@@ -866,7 +1111,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
     const test = scenario({ output: 'not-json', snapshot: async (call, root, deadlineAt, diagnostic) => {
       if (call === 4) {
         helper = fakeHelper();
-        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
         queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
         await result;
@@ -890,7 +1135,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
         snapshot: async (call, root, deadlineAt, diagnostic) => {
           if (call === 4) {
             helper = fakeHelper({ close: false });
-            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
             queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
             await result;
@@ -919,7 +1164,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
         snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
           if (call === 2) {
             helper = fakeHelper({ close: false });
-            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
               firstObserved, snapshotStage);
             helper.stdout.emit('error', new Error('private initial helper stream'));
@@ -949,7 +1194,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
         snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
           if (call === 3) {
             helper = fakeHelper({ close: false });
-            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
               firstObserved, snapshotStage);
             helper.stdout.emit('error', new Error('private final helper stream'));
@@ -977,7 +1222,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
       firstObserved, snapshotStage) => {
       if (call === 2) {
         helper = fakeHelper();
-        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
           firstObserved, snapshotStage);
         helper.stdout.emit('error', new Error('private closed helper stream'));
@@ -1144,7 +1389,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
     vi.useFakeTimers();
     try {
       const helper = fakeHelper({ close: false });
-      const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
         Date.now() + 120, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
       helper.stdout.emit('error', new Error('private stream'));
       await vi.advanceTimersByTimeAsync(121);
@@ -1163,7 +1408,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   it('keeps the first same-priority helper failure when another helper error follows', async () => {
     const helper = fakeHelper();
-    const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
     helper.stdout.emit('error', new Error('private first helper stream'));
     helper.child.emit('error', new Error('private later helper process'));
@@ -1203,7 +1448,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
   });
 
   it('diagnoses helper spawn failure without exposing the thrown error', async () => {
-    const error = await runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       Date.now() + 500, (() => { throw new Error('private spawn'); }) as typeof spawn)
       .catch((failure: unknown) => failure);
     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_SPAWN_FAILED' });
@@ -1212,7 +1457,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   it('diagnoses unavailable helper without attempting any executable fallback', async () => {
     const spawnImplementation = vi.fn();
-    const error = await runBoundedPowerShellJson('unused', [], {}, Date.now() + 500,
+    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, {}, Date.now() + 500,
       spawnImplementation).catch((failure: unknown) => failure);
     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_UNAVAILABLE' });
     expect(spawnImplementation).not.toHaveBeenCalled();
@@ -1220,7 +1465,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   it('diagnoses invalid helper deadline before spawn', async () => {
     const spawnImplementation = vi.fn();
-    const error = await runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
+    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
       NaN, spawnImplementation).catch((failure: unknown) => failure);
     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_DEADLINE_INVALID' });
     expect(spawnImplementation).not.toHaveBeenCalled();

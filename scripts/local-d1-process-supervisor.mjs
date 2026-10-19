@@ -260,6 +260,128 @@ const ENVIRONMENT_ALLOWLIST = [
   'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
 ];
 
+const SNAPSHOT_MARKER_ENVIRONMENT = Object.freeze([
+  'MOTOWORKS_SNAPSHOT_REPO_MARKER_B64',
+  'MOTOWORKS_SNAPSHOT_STATE_MARKER_B64',
+]);
+const SNAPSHOT_CLEANUP_CONTRACT = Object.freeze([
+  Object.freeze({ id: 'REMOVE_REPO', kind: 'remove', markerIndex: 0 }),
+  Object.freeze({ id: 'REMOVE_STATE', kind: 'remove', markerIndex: 1 }),
+  Object.freeze({ id: 'VERIFY_REPO', kind: 'verify', markerIndex: 0 }),
+  Object.freeze({ id: 'VERIFY_STATE', kind: 'verify', markerIndex: 1 }),
+  Object.freeze({ id: 'AGGREGATE_FAILURE', kind: 'aggregate' }),
+  Object.freeze({ id: 'DECODE', kind: 'decode' }),
+  Object.freeze({ id: 'CIM', kind: 'cim' }),
+]);
+const MAX_SNAPSHOT_MARKER_BYTES = 4_096;
+const MAX_SNAPSHOT_MARKER_BASE64_LENGTH = 5_464;
+const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function invalidSnapshotTransport() {
+  return new LocalD1ProcessError(ERROR_CODES.QUERY_RESULT_INVALID);
+}
+
+function assertValidSnapshotMarker(value) {
+  if (typeof value !== 'string' || value.length === 0) throw invalidSnapshotTransport();
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) throw invalidSnapshotTransport();
+      index += 1;
+      continue;
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) throw invalidSnapshotTransport();
+    if (code <= 0x1F || (code >= 0x7F && code <= 0x9F) || code === 0x2028 || code === 0x2029) {
+      throw invalidSnapshotTransport();
+    }
+  }
+  const bytes = Buffer.from(value, 'utf8');
+  if (bytes.length === 0 || bytes.length > MAX_SNAPSHOT_MARKER_BYTES) throw invalidSnapshotTransport();
+  return bytes;
+}
+
+/** @param {unknown} encoded */
+export function decodeSnapshotMarkerTransport(encoded) {
+  if (typeof encoded !== 'string' || encoded.length === 0 ||
+      encoded.length > MAX_SNAPSHOT_MARKER_BASE64_LENGTH || encoded.length % 4 !== 0 ||
+      !CANONICAL_BASE64.test(encoded)) throw invalidSnapshotTransport();
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length === 0 || bytes.length > MAX_SNAPSHOT_MARKER_BYTES ||
+      bytes.toString('base64') !== encoded) throw invalidSnapshotTransport();
+  let value;
+  try { value = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { throw invalidSnapshotTransport(); }
+  const validated = assertValidSnapshotMarker(value);
+  if (!validated.equals(bytes)) throw invalidSnapshotTransport();
+  return value;
+}
+
+function encodeSnapshotMarkerTransport(value) {
+  const encoded = assertValidSnapshotMarker(value).toString('base64');
+  if (decodeSnapshotMarkerTransport(encoded) !== value) throw invalidSnapshotTransport();
+  return encoded;
+}
+
+/** Returns the immutable execution order used by both the renderer and synthetic evaluator. */
+export function snapshotCleanupContractOperationIds() {
+  return Object.freeze(SNAPSHOT_CLEANUP_CONTRACT.map((operation) => operation.id));
+}
+
+/**
+ * Evaluates the production-owned cleanup contract against a synthetic adapter.
+ * This is not connected to the supervisor CLI and cannot change the rendered source.
+ * @param {{ remove: (name: string) => void, read: (name: string) => unknown,
+ *   aggregate: (failed: boolean) => void, decode: () => void, cim: () => void }} adapter
+ */
+export function evaluateSnapshotCleanupContract(adapter) {
+  if (!adapter || typeof adapter.remove !== 'function' || typeof adapter.read !== 'function' ||
+      typeof adapter.aggregate !== 'function' || typeof adapter.decode !== 'function' ||
+      typeof adapter.cim !== 'function') {
+    throw invalidSnapshotTransport();
+  }
+  let failed = false;
+  for (const operation of SNAPSHOT_CLEANUP_CONTRACT) {
+    if (operation.kind === 'remove') {
+      try { adapter.remove(SNAPSHOT_MARKER_ENVIRONMENT[operation.markerIndex]); }
+      catch { failed = true; }
+      continue;
+    }
+    if (operation.kind === 'verify') {
+      try {
+        const value = adapter.read(SNAPSHOT_MARKER_ENVIRONMENT[operation.markerIndex]);
+        if (value !== undefined && value !== null) failed = true;
+      } catch { failed = true; }
+      continue;
+    }
+    if (operation.kind === 'aggregate') {
+      try { adapter.aggregate(failed); }
+      catch { throw invalidSnapshotTransport(); }
+      if (failed) throw invalidSnapshotTransport();
+      continue;
+    }
+    try {
+      if (operation.kind === 'decode') adapter.decode();
+      else if (operation.kind === 'cim') adapter.cim();
+      else throw invalidSnapshotTransport();
+    } catch {
+      throw invalidSnapshotTransport();
+    }
+  }
+}
+
+function scrubSnapshotMarkerEnvironment(environment) {
+  for (const markerName of SNAPSHOT_MARKER_ENVIRONMENT) {
+    for (const existingName of Object.keys(environment)) {
+      if (existingName.toUpperCase() === markerName.toUpperCase()) delete environment[existingName];
+    }
+  }
+  for (const markerName of SNAPSHOT_MARKER_ENVIRONMENT) {
+    if (Object.keys(environment).some((existingName) =>
+      existingName.toUpperCase() === markerName.toUpperCase())) throw invalidSnapshotTransport();
+  }
+}
+
 export function createRestrictedEnvironment(source = process.env) {
   const environment = {};
   for (const name of ENVIRONMENT_ALLOWLIST) {
@@ -273,6 +395,33 @@ export function createRestrictedEnvironment(source = process.env) {
     WRANGLER_WRITE_LOGS: 'false',
     CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: 'false',
   };
+}
+
+/**
+ * @param {unknown} markers
+ * @param {Record<string, string>} environment
+ * @param {...unknown} unexpected
+ * @returns {{ args: readonly string[], environment: Readonly<Record<string, string>> }}
+ */
+export function createSnapshotHelperTransport(markers, environment = createRestrictedEnvironment(),
+  ...unexpected) {
+  if (!Array.isArray(markers) || markers.length !== 2 || unexpected.length !== 0 ||
+      !environment || typeof environment !== 'object') throw invalidSnapshotTransport();
+  const helperEnvironment = {};
+  for (const [name, value] of Object.entries(environment)) {
+    if (typeof value === 'string') helperEnvironment[name] = value;
+  }
+  scrubSnapshotMarkerEnvironment(helperEnvironment);
+  for (let index = 0; index < SNAPSHOT_MARKER_ENVIRONMENT.length; index += 1) {
+    helperEnvironment[SNAPSHOT_MARKER_ENVIRONMENT[index]] = encodeSnapshotMarkerTransport(markers[index]);
+  }
+  const source = renderSnapshotCleanupPowerShellSource();
+  validateSnapshotCleanupPowerShellSource(source);
+  const encodedCommand = Buffer.from(source, 'utf16le').toString('base64');
+  return Object.freeze({
+    args: Object.freeze(['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand]),
+    environment: Object.freeze(helperEnvironment),
+  });
 }
 
 /** @param {string[]} args */
@@ -345,7 +494,7 @@ function safePowerShellPath(environment) {
   return fs.existsSync(executable) ? executable : undefined;
 }
 
-export function runBoundedPowerShellJson(script, arguments_, environment, deadlineAt,
+export function runBoundedPowerShellJson(markers, environment, deadlineAt,
   spawnImplementation = spawn, diagnostic = createDiagnosticContext(deadlineAt),
   firstObserved = createFirstObservedFailureRecorder(), snapshotStage = diagnostic.currentStage()) {
   return new Promise((resolve, reject) => {
@@ -360,6 +509,12 @@ export function runBoundedPowerShellJson(script, arguments_, environment, deadli
         !executable ? 'SNAPSHOT_HELPER_UNAVAILABLE' : 'SNAPSHOT_DEADLINE_INVALID'));
       return;
     }
+    let transport;
+    try { transport = createSnapshotHelperTransport(markers, environment); }
+    catch {
+      reject(failure(ERROR_CODES.QUERY_RESULT_INVALID, 'SNAPSHOT_INVALID'));
+      return;
+    }
     let settled = false;
     let timedOut = false;
     let primaryFailure;
@@ -371,10 +526,9 @@ export function runBoundedPowerShellJson(script, arguments_, environment, deadli
     const timers = { stop: undefined, force: undefined, deadline: undefined };
     let child;
     try {
-      child = spawnImplementation(executable,
-        ['-NoProfile', '-NonInteractive', '-Command', script, ...arguments_], {
+      child = spawnImplementation(executable, transport.args, {
         shell: false, windowsHide: true, detached: false, stdio: ['ignore', 'pipe', 'pipe'],
-        env: environment,
+        env: transport.environment,
       });
     } catch {
       reject(failure(ERROR_CODES.CHILD_CLEANUP_INCOMPLETE, 'SNAPSHOT_HELPER_SPAWN_FAILED'));
@@ -477,11 +631,79 @@ export function runBoundedPowerShellJson(script, arguments_, environment, deadli
   });
 }
 
-const PROCESS_SNAPSHOT_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-$repositoryMarker = $args[0]
-$canonicalMarker = $args[1]
-$rows = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
+const SNAPSHOT_CONTRACT_BLOCK_PREFIX = '# MOTOWORKS-SNAPSHOT-CONTRACT';
+const SNAPSHOT_SCRIPT_PREAMBLE = String.raw`$ErrorActionPreference = 'Stop'
+$repositoryEnvironmentName = 'MOTOWORKS_SNAPSHOT_REPO_MARKER_B64'
+$canonicalEnvironmentName = 'MOTOWORKS_SNAPSHOT_STATE_MARKER_B64'
+$repositoryEncoded = $null
+$canonicalEncoded = $null
+$markerTransportFailed = $false
+try { $repositoryEncoded = [Environment]::GetEnvironmentVariable($repositoryEnvironmentName, 'Process') }
+catch { $markerTransportFailed = $true }
+try { $canonicalEncoded = [Environment]::GetEnvironmentVariable($canonicalEnvironmentName, 'Process') }
+catch { $markerTransportFailed = $true }`;
+
+/** @param {{ id: string, kind: string, markerIndex?: number }} operation */
+function renderSnapshotCleanupOperation(operation) {
+  switch (operation.id) {
+    case 'REMOVE_REPO':
+      return String.raw`try { [Environment]::SetEnvironmentVariable($repositoryEnvironmentName, $null, 'Process') }
+catch { $markerTransportFailed = $true }`;
+    case 'REMOVE_STATE':
+      return String.raw`try { [Environment]::SetEnvironmentVariable($canonicalEnvironmentName, $null, 'Process') }
+catch { $markerTransportFailed = $true }`;
+    case 'VERIFY_REPO':
+      return String.raw`try {
+  if ($null -ne [Environment]::GetEnvironmentVariable($repositoryEnvironmentName, 'Process')) {
+    $markerTransportFailed = $true
+  }
+}
+catch { $markerTransportFailed = $true }`;
+    case 'VERIFY_STATE':
+      return String.raw`try {
+  if ($null -ne [Environment]::GetEnvironmentVariable($canonicalEnvironmentName, 'Process')) {
+    $markerTransportFailed = $true
+  }
+}
+catch { $markerTransportFailed = $true }`;
+    case 'AGGREGATE_FAILURE':
+      return String.raw`if ($markerTransportFailed) {
+  throw 'Snapshot marker cleanup failed.'
+}
+function ConvertFrom-SnapshotMarker {
+  param([string]$Encoded)
+  if ([string]::IsNullOrEmpty($Encoded) -or $Encoded.Length -gt 5464 -or
+      ($Encoded.Length % 4) -ne 0 -or
+      $Encoded -cnotmatch '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$') {
+    throw 'Snapshot marker transport invalid.'
+  }
+  try { $bytes = [Convert]::FromBase64String($Encoded) }
+  catch { throw 'Snapshot marker transport invalid.' }
+  if ($bytes.Length -eq 0 -or $bytes.Length -gt 4096 -or
+      [Convert]::ToBase64String($bytes) -cne $Encoded) {
+    throw 'Snapshot marker transport invalid.'
+  }
+  $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+  try { $value = $utf8.GetString($bytes) }
+  catch { throw 'Snapshot marker transport invalid.' }
+  if ([string]::IsNullOrEmpty($value)) { throw 'Snapshot marker transport invalid.' }
+  foreach ($character in $value.ToCharArray()) {
+    $code = [int]$character
+    if ($code -le 0x1f -or ($code -ge 0x7f -and $code -le 0x9f) -or
+        $code -eq 0x2028 -or $code -eq 0x2029) {
+      throw 'Snapshot marker transport invalid.'
+    }
+  }
+  if ([Convert]::ToBase64String($utf8.GetBytes($value)) -cne $Encoded) {
+    throw 'Snapshot marker transport invalid.'
+  }
+  return $value
+}`;
+    case 'DECODE':
+      return String.raw`$repositoryMarker = ConvertFrom-SnapshotMarker $repositoryEncoded
+$canonicalMarker = ConvertFrom-SnapshotMarker $canonicalEncoded`;
+    case 'CIM':
+      return String.raw`$rows = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
   [pscustomobject]@{
     pid = [int]$_.ProcessId
     parentPid = [int]$_.ParentProcessId
@@ -491,14 +713,43 @@ $rows = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID }
     canonicalMatch = [bool]($_.CommandLine -and $_.CommandLine.Contains($canonicalMarker))
   }
 })
-ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)
-`;
+ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)`;
+    default:
+      throw invalidSnapshotTransport();
+  }
+}
+
+function renderSnapshotContractBlock(operation) {
+  return `${SNAPSHOT_CONTRACT_BLOCK_PREFIX}:${operation.id}:BEGIN\n${renderSnapshotCleanupOperation(operation)}\n` +
+    `${SNAPSHOT_CONTRACT_BLOCK_PREFIX}:${operation.id}:END`;
+}
+
+export function renderSnapshotCleanupPowerShellSource() {
+  return `${SNAPSHOT_SCRIPT_PREAMBLE}\n${SNAPSHOT_CLEANUP_CONTRACT.map(renderSnapshotContractBlock).join('\n')}\n`;
+}
+
+export function validateSnapshotCleanupPowerShellSource(source) {
+  if (typeof source !== 'string') throw invalidSnapshotTransport();
+  const blockPattern = /^# MOTOWORKS-SNAPSHOT-CONTRACT:([A-Z_]+):BEGIN\n([\s\S]*?)\n# MOTOWORKS-SNAPSHOT-CONTRACT:\1:END$/gm;
+  const observed = [];
+  let match;
+  while ((match = blockPattern.exec(source)) !== null) {
+    const operation = SNAPSHOT_CLEANUP_CONTRACT[observed.length];
+    if (!operation || match[1] !== operation.id || match[2] !== renderSnapshotCleanupOperation(operation)) {
+      throw invalidSnapshotTransport();
+    }
+    observed.push(match[1]);
+  }
+  if (observed.length !== SNAPSHOT_CLEANUP_CONTRACT.length ||
+      source !== renderSnapshotCleanupPowerShellSource()) throw invalidSnapshotTransport();
+  return Object.freeze(observed);
+}
 
 export function createWindowsProcessObserver({ environment = createRestrictedEnvironment(), repositoryMarker = '', canonicalMarker = '' } = {}) {
   return {
     async snapshot(deadlineAt, diagnostic, firstObserved, snapshotStage) {
       if (process.platform !== 'win32') return [];
-      const rows = await runBoundedPowerShellJson(PROCESS_SNAPSHOT_SCRIPT,
+      const rows = await runBoundedPowerShellJson(
         [repositoryMarker, canonicalMarker], environment, deadlineAt, spawn, diagnostic,
         firstObserved, snapshotStage);
       return Array.isArray(rows) ? rows : rows ? [rows] : [];

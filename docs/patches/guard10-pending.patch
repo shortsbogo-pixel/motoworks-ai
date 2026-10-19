@@ -1,0 +1,1078 @@
+diff --git a/app/api/orders/route.ts b/app/api/orders/route.ts
+index 1d6ef15..e210033 100644
+--- a/app/api/orders/route.ts
++++ b/app/api/orders/route.ts
+@@ -589,33 +589,39 @@ export async function POST(request: Request) {
+       throw new HttpError(400, 'paymentAmount는 주문 합계를 초과할 수 없습니다.');
+     }
+ 
+-    const idempotencyFingerprint = await sha256Hex(
+-      JSON.stringify({
+-        shopId,
+-        serviceDate,
+-        serviceType,
+-        vehicleRef: body.vehicleId?.trim()
+-          ? { vehicleId: body.vehicleId.trim() }
++    const idempotencyPayload = JSON.stringify({
++      shopId,
++      serviceDate,
++      serviceType,
++      vehicleRef: body.vehicleId?.trim()
++        ? { vehicleId: body.vehicleId.trim() }
++        : {
++            plateText: body.plateText?.trim() || '',
++            vehicleModel: body.vehicleModel?.trim() || '차종 미확인',
++          },
++      customerRef: body.customerId?.trim()
++        ? { customerId: body.customerId.trim() }
++        : body.vehicleId?.trim()
++          ? { fromVehicle: true }
+           : {
+-              plateText: body.plateText?.trim() || '',
+-              vehicleModel: body.vehicleModel?.trim() || '차종 미확인',
++              customerName: body.customerName?.trim() || '현장 수기접수 고객',
++              phone: body.phone?.trim() || '',
+             },
+-        customerRef: body.customerId?.trim()
+-          ? { customerId: body.customerId.trim() }
+-          : body.vehicleId?.trim()
+-            ? { fromVehicle: true }
+-            : {
+-                customerName: body.customerName?.trim() || '현장 수기접수 고객',
+-                phone: body.phone?.trim() || '',
+-              },
+-        items,
+-        paymentMethod,
+-        paymentAmount,
+-        paymentNote: body.paymentNote?.trim() || null,
+-        requestImmediateApproval: isApproved,
+-        voiceDraftId: voiceDraftReference?.draftId ?? null,
+-        voiceDraftVersion: voiceDraftReference?.draftVersion ?? null,
+-      }),
++      items,
++      paymentMethod,
++      paymentAmount,
++      paymentNote: body.paymentNote?.trim() || null,
++      requestImmediateApproval: isApproved,
++      voiceDraftId: voiceDraftReference?.draftId ?? null,
++      voiceDraftVersion: voiceDraftReference?.draftVersion ?? null,
++    });
++
++    // payload에 원문 번호판·고객명·전화번호가 포함되므로 평문 SHA-256은 탐색공간이
++    // 좁은 값에 대해 역산 가능하다. assertServerEnvironment(위)가 PLATE_HASH_SECRET을
++    // 이미 보장하므로 서버 시크릿 기반 HMAC으로 계산한다. (가드 10)
++    const idempotencyFingerprint = await hashPlateDigits(
++      idempotencyPayload,
++      runtime.PLATE_HASH_SECRET || process.env.PLATE_HASH_SECRET || '',
+     );
+ 
+     const findExistingOrder = () =>
+@@ -628,10 +634,18 @@ export async function POST(request: Request) {
+         .bind(ORGANIZATION_ID, shopId, idempotencyKey)
+         .first<ExistingOrderRow>();
+ 
+-    const assertMatchingIdempotency = (existing: ExistingOrderRow) => {
+-      const fingerprintMatches =
++    const assertMatchingIdempotency = async (existing: ExistingOrderRow) => {
++      let fingerprintMatches =
+         existing.idempotency_fingerprint === idempotencyFingerprint ||
+         (!voiceDraftReference && existing.idempotency_fingerprint === null);
++      // HMAC 전환(가드 10) 이전에 평문 SHA-256으로 저장된 행과의 재시도 호환.
++      // 신규 저장은 항상 HMAC이며, 이 비교는 불일치한 기존 행이 있을 때만 수행한다.
++      // 전환 배포 이전 주문이 재시도 창을 모두 벗어나면 이 분기를 제거할 수 있다.
++      if (!fingerprintMatches && existing.idempotency_fingerprint !== null) {
++        fingerprintMatches =
++          existing.idempotency_fingerprint ===
++          (await sha256Hex(idempotencyPayload));
++      }
+       const voiceReferenceMatches = voiceDraftReference
+         ? existing.source_voice_draft_id === voiceDraftReference.draftId &&
+           existing.source_voice_draft_version === voiceDraftReference.draftVersion
+@@ -646,7 +660,7 @@ export async function POST(request: Request) {
+ 
+     const existingBeforeWrite = await findExistingOrder();
+     if (existingBeforeWrite) {
+-      assertMatchingIdempotency(existingBeforeWrite);
++      await assertMatchingIdempotency(existingBeforeWrite);
+       return existingOrderResponse(existingBeforeWrite, idempotencyKey);
+     }
+ 
+@@ -878,7 +892,7 @@ export async function POST(request: Request) {
+       // 에러 문자열에 의존하지 않고, 먼저 동일 idempotency 요청의 완료 여부를 확인한다.
+       const existing = await findExistingOrder();
+       if (existing) {
+-        assertMatchingIdempotency(existing);
++        await assertMatchingIdempotency(existing);
+         return existingOrderResponse(existing, idempotencyKey);
+       }
+       if (voiceDraftReference) {
+diff --git a/components/manual-order-modal.tsx b/components/manual-order-modal.tsx
+index 6822593..2452057 100644
+--- a/components/manual-order-modal.tsx
++++ b/components/manual-order-modal.tsx
+@@ -29,6 +29,7 @@ import {
+   isVoiceFieldUncertain,
+   mergeVoiceNotes,
+   normalizeVoiceDraftResponse,
++  resolveVoiceDisabledReason,
+   safeVoiceErrorMessage,
+   voiceDraftOrderReference,
+   voiceDraftToForm,
+@@ -351,7 +352,8 @@ export function ManualOrderModal({
+       !requestVehicleId
+     ) {
+       setVoiceError(
+-        '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.',
++        voiceDisabledReason ??
++          '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.',
+       );
+       return;
+     }
+@@ -626,6 +628,9 @@ export function ManualOrderModal({
+     setSelectedVehicle(cand);
+     setIsNewVehicle(false);
+     setCustomPlate(cand.fullPlate);
++    // 차량은 소속 지점 범위에서만 조회·저장된다. 지점을 맞추지 않으면 Voice가 잠기고
++    // 저장도 서버에서 404(지정된 차량을 찾을 수 없습니다)로 실패한다.
++    if (cand.shopId) setShopId(cand.shopId);
+     setStep('entry');
+   };
+ 
+@@ -790,6 +795,15 @@ export function ManualOrderModal({
+     isNewVehicle,
+     isBusy: voiceBusy,
+   });
++  // 원인을 밝히지 않으면 사용자는 지점 불일치를 차량 미선택으로 오해해 조회를 반복한다.
++  const voiceDisabledReason = resolveVoiceDisabledReason({
++    vehicleId: selectedVehicle?.vehicleId,
++    vehicleShopId: selectedVehicle?.shopId,
++    vehicleShopName: selectedVehicle?.shopName,
++    shopId,
++    isNewVehicle,
++    isBusy: voiceBusy,
++  });
+   const appliedVoiceItems = items.filter((item) =>
+     appliedVoiceItemIds.includes(item.id),
+   );
+@@ -1355,10 +1369,8 @@ export function ManualOrderModal({
+                       <Spinner className="h-3.5 w-3.5" />
+                       {VOICE_STATE_LABELS[voiceUiState]}
+                     </span>
+-                  ) : !voiceCanRecord && voiceUiState !== 'recording' ? (
+-                    <span>
+-                      번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.
+-                    </span>
++                  ) : voiceDisabledReason && voiceUiState !== 'recording' ? (
++                    <span>{voiceDisabledReason}</span>
+                   ) : voiceMode === 'hold' ? (
+                     <span>버튼을 누른 채 말하고 손을 떼면 처리합니다.</span>
+                   ) : (
+diff --git a/lib/client/voice-draft-form.ts b/lib/client/voice-draft-form.ts
+index 1d3c9bf..80c7b8a 100644
+--- a/lib/client/voice-draft-form.ts
++++ b/lib/client/voice-draft-form.ts
+@@ -123,6 +123,29 @@ export function canRecordVoice(input: {
+   );
+ }
+ 
++/**
++ * canRecordVoice가 거짓인 원인을 사용자 문구로 되돌린다.
++ * canRecordVoice와 같은 입력을 받아 조건 순서가 어긋나지 않게 한다.
++ */
++export function resolveVoiceDisabledReason(input: {
++  vehicleId?: string | null;
++  vehicleShopId?: string | null;
++  vehicleShopName?: string | null;
++  shopId: string;
++  isNewVehicle: boolean;
++  isBusy: boolean;
++}): string | null {
++  if (canRecordVoice(input)) return null;
++  if (input.isBusy) return '음성 처리가 끝난 뒤에 다시 녹음할 수 있습니다.';
++  if (input.isNewVehicle) {
++    return '신규 등록 차량은 음성 입력을 쓸 수 없습니다. 번호판을 조회해 기존 차량을 선택하세요.';
++  }
++  if (!input.vehicleId) {
++    return '번호판 조회 후 차량을 직접 선택해야 음성 입력을 사용할 수 있습니다.';
++  }
++  return `선택한 차량은 ${input.vehicleShopName || '다른 지점'} 소속입니다. 아래 [정비 지점]을 해당 지점으로 바꾸면 음성 입력이 열립니다.`;
++}
++
+ export function isCurrentVoiceRequest(input: {
+   requestGeneration: number;
+   currentGeneration: number;
+diff --git a/scripts/local-d1-process-supervisor.mjs b/scripts/local-d1-process-supervisor.mjs
+index 89ef71c..d2fe834 100644
+--- a/scripts/local-d1-process-supervisor.mjs
++++ b/scripts/local-d1-process-supervisor.mjs
+@@ -260,6 +260,128 @@ const ENVIRONMENT_ALLOWLIST = [
+   'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+ ];
+ 
++const SNAPSHOT_MARKER_ENVIRONMENT = Object.freeze([
++  'MOTOWORKS_SNAPSHOT_REPO_MARKER_B64',
++  'MOTOWORKS_SNAPSHOT_STATE_MARKER_B64',
++]);
++const SNAPSHOT_CLEANUP_CONTRACT = Object.freeze([
++  Object.freeze({ id: 'REMOVE_REPO', kind: 'remove', markerIndex: 0 }),
++  Object.freeze({ id: 'REMOVE_STATE', kind: 'remove', markerIndex: 1 }),
++  Object.freeze({ id: 'VERIFY_REPO', kind: 'verify', markerIndex: 0 }),
++  Object.freeze({ id: 'VERIFY_STATE', kind: 'verify', markerIndex: 1 }),
++  Object.freeze({ id: 'AGGREGATE_FAILURE', kind: 'aggregate' }),
++  Object.freeze({ id: 'DECODE', kind: 'decode' }),
++  Object.freeze({ id: 'CIM', kind: 'cim' }),
++]);
++const MAX_SNAPSHOT_MARKER_BYTES = 4_096;
++const MAX_SNAPSHOT_MARKER_BASE64_LENGTH = 5_464;
++const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
++
++function invalidSnapshotTransport() {
++  return new LocalD1ProcessError(ERROR_CODES.QUERY_RESULT_INVALID);
++}
++
++function assertValidSnapshotMarker(value) {
++  if (typeof value !== 'string' || value.length === 0) throw invalidSnapshotTransport();
++  for (let index = 0; index < value.length; index += 1) {
++    const code = value.charCodeAt(index);
++    if (code >= 0xD800 && code <= 0xDBFF) {
++      const next = value.charCodeAt(index + 1);
++      if (!(next >= 0xDC00 && next <= 0xDFFF)) throw invalidSnapshotTransport();
++      index += 1;
++      continue;
++    }
++    if (code >= 0xDC00 && code <= 0xDFFF) throw invalidSnapshotTransport();
++    if (code <= 0x1F || (code >= 0x7F && code <= 0x9F) || code === 0x2028 || code === 0x2029) {
++      throw invalidSnapshotTransport();
++    }
++  }
++  const bytes = Buffer.from(value, 'utf8');
++  if (bytes.length === 0 || bytes.length > MAX_SNAPSHOT_MARKER_BYTES) throw invalidSnapshotTransport();
++  return bytes;
++}
++
++/** @param {unknown} encoded */
++export function decodeSnapshotMarkerTransport(encoded) {
++  if (typeof encoded !== 'string' || encoded.length === 0 ||
++      encoded.length > MAX_SNAPSHOT_MARKER_BASE64_LENGTH || encoded.length % 4 !== 0 ||
++      !CANONICAL_BASE64.test(encoded)) throw invalidSnapshotTransport();
++  const bytes = Buffer.from(encoded, 'base64');
++  if (bytes.length === 0 || bytes.length > MAX_SNAPSHOT_MARKER_BYTES ||
++      bytes.toString('base64') !== encoded) throw invalidSnapshotTransport();
++  let value;
++  try { value = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
++  catch { throw invalidSnapshotTransport(); }
++  const validated = assertValidSnapshotMarker(value);
++  if (!validated.equals(bytes)) throw invalidSnapshotTransport();
++  return value;
++}
++
++function encodeSnapshotMarkerTransport(value) {
++  const encoded = assertValidSnapshotMarker(value).toString('base64');
++  if (decodeSnapshotMarkerTransport(encoded) !== value) throw invalidSnapshotTransport();
++  return encoded;
++}
++
++/** Returns the immutable execution order used by both the renderer and synthetic evaluator. */
++export function snapshotCleanupContractOperationIds() {
++  return Object.freeze(SNAPSHOT_CLEANUP_CONTRACT.map((operation) => operation.id));
++}
++
++/**
++ * Evaluates the production-owned cleanup contract against a synthetic adapter.
++ * This is not connected to the supervisor CLI and cannot change the rendered source.
++ * @param {{ remove: (name: string) => void, read: (name: string) => unknown,
++ *   aggregate: (failed: boolean) => void, decode: () => void, cim: () => void }} adapter
++ */
++export function evaluateSnapshotCleanupContract(adapter) {
++  if (!adapter || typeof adapter.remove !== 'function' || typeof adapter.read !== 'function' ||
++      typeof adapter.aggregate !== 'function' || typeof adapter.decode !== 'function' ||
++      typeof adapter.cim !== 'function') {
++    throw invalidSnapshotTransport();
++  }
++  let failed = false;
++  for (const operation of SNAPSHOT_CLEANUP_CONTRACT) {
++    if (operation.kind === 'remove') {
++      try { adapter.remove(SNAPSHOT_MARKER_ENVIRONMENT[operation.markerIndex]); }
++      catch { failed = true; }
++      continue;
++    }
++    if (operation.kind === 'verify') {
++      try {
++        const value = adapter.read(SNAPSHOT_MARKER_ENVIRONMENT[operation.markerIndex]);
++        if (value !== undefined && value !== null) failed = true;
++      } catch { failed = true; }
++      continue;
++    }
++    if (operation.kind === 'aggregate') {
++      try { adapter.aggregate(failed); }
++      catch { throw invalidSnapshotTransport(); }
++      if (failed) throw invalidSnapshotTransport();
++      continue;
++    }
++    try {
++      if (operation.kind === 'decode') adapter.decode();
++      else if (operation.kind === 'cim') adapter.cim();
++      else throw invalidSnapshotTransport();
++    } catch {
++      throw invalidSnapshotTransport();
++    }
++  }
++}
++
++function scrubSnapshotMarkerEnvironment(environment) {
++  for (const markerName of SNAPSHOT_MARKER_ENVIRONMENT) {
++    for (const existingName of Object.keys(environment)) {
++      if (existingName.toUpperCase() === markerName.toUpperCase()) delete environment[existingName];
++    }
++  }
++  for (const markerName of SNAPSHOT_MARKER_ENVIRONMENT) {
++    if (Object.keys(environment).some((existingName) =>
++      existingName.toUpperCase() === markerName.toUpperCase())) throw invalidSnapshotTransport();
++  }
++}
++
+ export function createRestrictedEnvironment(source = process.env) {
+   const environment = {};
+   for (const name of ENVIRONMENT_ALLOWLIST) {
+@@ -275,6 +397,33 @@ export function createRestrictedEnvironment(source = process.env) {
+   };
+ }
+ 
++/**
++ * @param {unknown} markers
++ * @param {Record<string, string>} environment
++ * @param {...unknown} unexpected
++ * @returns {{ args: readonly string[], environment: Readonly<Record<string, string>> }}
++ */
++export function createSnapshotHelperTransport(markers, environment = createRestrictedEnvironment(),
++  ...unexpected) {
++  if (!Array.isArray(markers) || markers.length !== 2 || unexpected.length !== 0 ||
++      !environment || typeof environment !== 'object') throw invalidSnapshotTransport();
++  const helperEnvironment = {};
++  for (const [name, value] of Object.entries(environment)) {
++    if (typeof value === 'string') helperEnvironment[name] = value;
++  }
++  scrubSnapshotMarkerEnvironment(helperEnvironment);
++  for (let index = 0; index < SNAPSHOT_MARKER_ENVIRONMENT.length; index += 1) {
++    helperEnvironment[SNAPSHOT_MARKER_ENVIRONMENT[index]] = encodeSnapshotMarkerTransport(markers[index]);
++  }
++  const source = renderSnapshotCleanupPowerShellSource();
++  validateSnapshotCleanupPowerShellSource(source);
++  const encodedCommand = Buffer.from(source, 'utf16le').toString('base64');
++  return Object.freeze({
++    args: Object.freeze(['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand]),
++    environment: Object.freeze(helperEnvironment),
++  });
++}
++
+ /** @param {string[]} args */
+ export function assertLocalWranglerArgs(args, { mode, target, expectedQuery }) {
+   if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string') ||
+@@ -345,7 +494,7 @@ function safePowerShellPath(environment) {
+   return fs.existsSync(executable) ? executable : undefined;
+ }
+ 
+-export function runBoundedPowerShellJson(script, arguments_, environment, deadlineAt,
++export function runBoundedPowerShellJson(markers, environment, deadlineAt,
+   spawnImplementation = spawn, diagnostic = createDiagnosticContext(deadlineAt),
+   firstObserved = createFirstObservedFailureRecorder(), snapshotStage = diagnostic.currentStage()) {
+   return new Promise((resolve, reject) => {
+@@ -360,6 +509,12 @@ export function runBoundedPowerShellJson(script, arguments_, environment, deadli
+         !executable ? 'SNAPSHOT_HELPER_UNAVAILABLE' : 'SNAPSHOT_DEADLINE_INVALID'));
+       return;
+     }
++    let transport;
++    try { transport = createSnapshotHelperTransport(markers, environment); }
++    catch {
++      reject(failure(ERROR_CODES.QUERY_RESULT_INVALID, 'SNAPSHOT_INVALID'));
++      return;
++    }
+     let settled = false;
+     let timedOut = false;
+     let primaryFailure;
+@@ -371,10 +526,9 @@ export function runBoundedPowerShellJson(script, arguments_, environment, deadli
+     const timers = { stop: undefined, force: undefined, deadline: undefined };
+     let child;
+     try {
+-      child = spawnImplementation(executable,
+-        ['-NoProfile', '-NonInteractive', '-Command', script, ...arguments_], {
++      child = spawnImplementation(executable, transport.args, {
+         shell: false, windowsHide: true, detached: false, stdio: ['ignore', 'pipe', 'pipe'],
+-        env: environment,
++        env: transport.environment,
+       });
+     } catch {
+       reject(failure(ERROR_CODES.CHILD_CLEANUP_INCOMPLETE, 'SNAPSHOT_HELPER_SPAWN_FAILED'));
+@@ -477,11 +631,79 @@ export function runBoundedPowerShellJson(script, arguments_, environment, deadli
+   });
+ }
+ 
+-const PROCESS_SNAPSHOT_SCRIPT = String.raw`
+-$ErrorActionPreference = 'Stop'
+-$repositoryMarker = $args[0]
+-$canonicalMarker = $args[1]
+-$rows = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
++const SNAPSHOT_CONTRACT_BLOCK_PREFIX = '# MOTOWORKS-SNAPSHOT-CONTRACT';
++const SNAPSHOT_SCRIPT_PREAMBLE = String.raw`$ErrorActionPreference = 'Stop'
++$repositoryEnvironmentName = 'MOTOWORKS_SNAPSHOT_REPO_MARKER_B64'
++$canonicalEnvironmentName = 'MOTOWORKS_SNAPSHOT_STATE_MARKER_B64'
++$repositoryEncoded = $null
++$canonicalEncoded = $null
++$markerTransportFailed = $false
++try { $repositoryEncoded = [Environment]::GetEnvironmentVariable($repositoryEnvironmentName, 'Process') }
++catch { $markerTransportFailed = $true }
++try { $canonicalEncoded = [Environment]::GetEnvironmentVariable($canonicalEnvironmentName, 'Process') }
++catch { $markerTransportFailed = $true }`;
++
++/** @param {{ id: string, kind: string, markerIndex?: number }} operation */
++function renderSnapshotCleanupOperation(operation) {
++  switch (operation.id) {
++    case 'REMOVE_REPO':
++      return String.raw`try { [Environment]::SetEnvironmentVariable($repositoryEnvironmentName, $null, 'Process') }
++catch { $markerTransportFailed = $true }`;
++    case 'REMOVE_STATE':
++      return String.raw`try { [Environment]::SetEnvironmentVariable($canonicalEnvironmentName, $null, 'Process') }
++catch { $markerTransportFailed = $true }`;
++    case 'VERIFY_REPO':
++      return String.raw`try {
++  if ($null -ne [Environment]::GetEnvironmentVariable($repositoryEnvironmentName, 'Process')) {
++    $markerTransportFailed = $true
++  }
++}
++catch { $markerTransportFailed = $true }`;
++    case 'VERIFY_STATE':
++      return String.raw`try {
++  if ($null -ne [Environment]::GetEnvironmentVariable($canonicalEnvironmentName, 'Process')) {
++    $markerTransportFailed = $true
++  }
++}
++catch { $markerTransportFailed = $true }`;
++    case 'AGGREGATE_FAILURE':
++      return String.raw`if ($markerTransportFailed) {
++  throw 'Snapshot marker cleanup failed.'
++}
++function ConvertFrom-SnapshotMarker {
++  param([string]$Encoded)
++  if ([string]::IsNullOrEmpty($Encoded) -or $Encoded.Length -gt 5464 -or
++      ($Encoded.Length % 4) -ne 0 -or
++      $Encoded -cnotmatch '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$') {
++    throw 'Snapshot marker transport invalid.'
++  }
++  try { $bytes = [Convert]::FromBase64String($Encoded) }
++  catch { throw 'Snapshot marker transport invalid.' }
++  if ($bytes.Length -eq 0 -or $bytes.Length -gt 4096 -or
++      [Convert]::ToBase64String($bytes) -cne $Encoded) {
++    throw 'Snapshot marker transport invalid.'
++  }
++  $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
++  try { $value = $utf8.GetString($bytes) }
++  catch { throw 'Snapshot marker transport invalid.' }
++  if ([string]::IsNullOrEmpty($value)) { throw 'Snapshot marker transport invalid.' }
++  foreach ($character in $value.ToCharArray()) {
++    $code = [int]$character
++    if ($code -le 0x1f -or ($code -ge 0x7f -and $code -le 0x9f) -or
++        $code -eq 0x2028 -or $code -eq 0x2029) {
++      throw 'Snapshot marker transport invalid.'
++    }
++  }
++  if ([Convert]::ToBase64String($utf8.GetBytes($value)) -cne $Encoded) {
++    throw 'Snapshot marker transport invalid.'
++  }
++  return $value
++}`;
++    case 'DECODE':
++      return String.raw`$repositoryMarker = ConvertFrom-SnapshotMarker $repositoryEncoded
++$canonicalMarker = ConvertFrom-SnapshotMarker $canonicalEncoded`;
++    case 'CIM':
++      return String.raw`$rows = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
+   [pscustomobject]@{
+     pid = [int]$_.ProcessId
+     parentPid = [int]$_.ParentProcessId
+@@ -491,14 +713,43 @@ $rows = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID }
+     canonicalMatch = [bool]($_.CommandLine -and $_.CommandLine.Contains($canonicalMarker))
+   }
+ })
+-ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)
+-`;
++ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)`;
++    default:
++      throw invalidSnapshotTransport();
++  }
++}
++
++function renderSnapshotContractBlock(operation) {
++  return `${SNAPSHOT_CONTRACT_BLOCK_PREFIX}:${operation.id}:BEGIN\n${renderSnapshotCleanupOperation(operation)}\n` +
++    `${SNAPSHOT_CONTRACT_BLOCK_PREFIX}:${operation.id}:END`;
++}
++
++export function renderSnapshotCleanupPowerShellSource() {
++  return `${SNAPSHOT_SCRIPT_PREAMBLE}\n${SNAPSHOT_CLEANUP_CONTRACT.map(renderSnapshotContractBlock).join('\n')}\n`;
++}
++
++export function validateSnapshotCleanupPowerShellSource(source) {
++  if (typeof source !== 'string') throw invalidSnapshotTransport();
++  const blockPattern = /^# MOTOWORKS-SNAPSHOT-CONTRACT:([A-Z_]+):BEGIN\n([\s\S]*?)\n# MOTOWORKS-SNAPSHOT-CONTRACT:\1:END$/gm;
++  const observed = [];
++  let match;
++  while ((match = blockPattern.exec(source)) !== null) {
++    const operation = SNAPSHOT_CLEANUP_CONTRACT[observed.length];
++    if (!operation || match[1] !== operation.id || match[2] !== renderSnapshotCleanupOperation(operation)) {
++      throw invalidSnapshotTransport();
++    }
++    observed.push(match[1]);
++  }
++  if (observed.length !== SNAPSHOT_CLEANUP_CONTRACT.length ||
++      source !== renderSnapshotCleanupPowerShellSource()) throw invalidSnapshotTransport();
++  return Object.freeze(observed);
++}
+ 
+ export function createWindowsProcessObserver({ environment = createRestrictedEnvironment(), repositoryMarker = '', canonicalMarker = '' } = {}) {
+   return {
+     async snapshot(deadlineAt, diagnostic, firstObserved, snapshotStage) {
+       if (process.platform !== 'win32') return [];
+-      const rows = await runBoundedPowerShellJson(PROCESS_SNAPSHOT_SCRIPT,
++      const rows = await runBoundedPowerShellJson(
+         [repositoryMarker, canonicalMarker], environment, deadlineAt, spawn, diagnostic,
+         firstObserved, snapshotStage);
+       return Array.isArray(rows) ? rows : rows ? [rows] : [];
+diff --git a/tests/local_d1_process_supervisor.test.ts b/tests/local_d1_process_supervisor.test.ts
+index f0a9c2d..be9697f 100644
+--- a/tests/local_d1_process_supervisor.test.ts
++++ b/tests/local_d1_process_supervisor.test.ts
+@@ -1,4 +1,5 @@
+ import { spawn, type ChildProcess } from 'node:child_process';
++import { createHash } from 'node:crypto';
+ import { EventEmitter } from 'node:events';
+ import fs from 'node:fs';
+ import os from 'node:os';
+@@ -20,12 +21,19 @@ import {
+   createIdentityRegistry,
+   chooseCleanup,
+   createRestrictedEnvironment,
++  createSnapshotHelperTransport,
++  decodeSnapshotMarkerTransport,
++  evaluateSnapshotCleanupContract,
++  renderSnapshotCleanupPowerShellSource,
+   runBoundedPowerShellJson,
++  snapshotCleanupContractOperationIds,
+   superviseProcess,
++  validateSnapshotCleanupPowerShellSource,
+   waitForDirectChildClose,
+ } from '../scripts/local-d1-process-supervisor.mjs';
+ 
+ const token = `motoworks-h11-${process.pid}`;
++const SNAPSHOT_MARKERS: [string, string] = ['repository-marker', 'canonical-marker'];
+ const childDirectory = fs.mkdtempSync(path.join(os.tmpdir(), `${token}-`));
+ const children = new Set<ChildProcess>();
+ let sequence = 0;
+@@ -484,6 +492,243 @@ describe('local D1 async process supervisor security', () => {
+     expect(environment).not.toHaveProperty('NODE_OPTIONS');
+   });
+ 
++  describe('encoded snapshot marker transport', () => {
++    const repositoryEnvironmentName = 'MOTOWORKS_SNAPSHOT_REPO_MARKER_B64';
++    const canonicalEnvironmentName = 'MOTOWORKS_SNAPSHOT_STATE_MARKER_B64';
++
++    it('uses one fixed UTF-16LE EncodedCommand with no trailing marker arguments or BOM', () => {
++      const environment = createRestrictedEnvironment({ PATH: 'safe', SystemRoot: 'safe-root' } as unknown as NodeJS.ProcessEnv);
++      const first = createSnapshotHelperTransport(['repository one', 'state one'], environment);
++      const second = createSnapshotHelperTransport(['저장소 two', 'state two'], environment);
++      expect(first.args).toHaveLength(4);
++      expect(first.args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand']);
++      expect(first.args[3]).toBe(second.args[3]);
++      expect(createHash('sha256').update(first.args[3]).digest('hex'))
++        .toBe(createHash('sha256').update(second.args[3]).digest('hex'));
++      const source = Buffer.from(first.args[3], 'base64').toString('utf16le');
++      expect(source.charCodeAt(0)).not.toBe(0xFEFF);
++      expect(source).not.toContain('-Command');
++      expect(source).not.toMatch(/\$args\s*\[/i);
++      expect(source).not.toContain('repository one');
++      expect(source).not.toContain('state one');
++      expect(first.args.join(' ')).not.toContain('repository one');
++      expect(first.args.join(' ')).not.toContain('state one');
++    });
++
++    it('adds exactly two canonical marker variables after removing case variants', () => {
++      const base = { ...createRestrictedEnvironment({ PATH: 'safe', SystemRoot: 'safe-root' } as unknown as NodeJS.ProcessEnv),
++        motoworks_snapshot_repo_marker_b64: 'stale', MOTOWORKS_SNAPSHOT_STATE_MARKER_B64: 'stale' };
++      const transport = createSnapshotHelperTransport(['repo', 'state'], base);
++      const markerKeys = Object.keys(transport.environment)
++        .filter((name) => name.toUpperCase().startsWith('MOTOWORKS_SNAPSHOT_'));
++      expect(markerKeys.sort()).toEqual([canonicalEnvironmentName, repositoryEnvironmentName].sort());
++      expect(decodeSnapshotMarkerTransport(transport.environment[repositoryEnvironmentName])).toBe('repo');
++      expect(decodeSnapshotMarkerTransport(transport.environment[canonicalEnvironmentName])).toBe('state');
++      expect(transport.environment).not.toHaveProperty('motoworks_snapshot_repo_marker_b64');
++      expect(createRestrictedEnvironment({
++        [repositoryEnvironmentName]: 'not-forwarded', [canonicalEnvironmentName]: 'not-forwarded',
++      } as unknown as NodeJS.ProcessEnv)).not.toHaveProperty(repositoryEnvironmentName);
++    });
++
++    it.each([
++      'path with spaces', '한글 경로', 'quote\'and"double', 'ampersand&semicolon;',
++      '(parentheses)[brackets]', 'hyphen-name', 'C:\\local\\state:path',
++      '$env:PATH; Write-Output injected', '`$(Get-Process)', 'emoji-🚗',
++    ])('round-trips marker data without changing the fixed source: %s', (marker) => {
++      const transport = createSnapshotHelperTransport([marker, `state-${marker}`], createRestrictedEnvironment());
++      expect(decodeSnapshotMarkerTransport(transport.environment[repositoryEnvironmentName])).toBe(marker);
++      expect(decodeSnapshotMarkerTransport(transport.environment[canonicalEnvironmentName])).toBe(`state-${marker}`);
++      expect(Buffer.from(transport.args[3], 'base64').toString('utf16le')).not.toContain(marker);
++    });
++
++    it.each([
++      null, undefined, '', 'nul\0value', 'line\rreturn', 'line\nfeed', '\u007f', '\u0085',
++      '\u2028', '\u2029', 'x'.repeat(4_097), '\uD800', '\uDC00',
++    ])('rejects invalid marker data before spawn without exposing it: %#', async (marker) => {
++      const spawnImplementation = vi.fn();
++      const error = await runBoundedPowerShellJson([marker, 'state-marker'], createRestrictedEnvironment(),
++        Date.now() + 500, spawnImplementation).catch((failure: unknown) => failure);
++      expect(error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
++        message: 'Local D1 process failed' });
++      expect(spawnImplementation).not.toHaveBeenCalled();
++      const renderedMarker = typeof marker === 'string' ? marker : String(marker);
++      if (renderedMarker.length > 0) expect(String(error)).not.toContain(renderedMarker);
++    });
++
++    it('rejects marker cardinality and unexpected transport arguments before building a command', () => {
++      expect(() => createSnapshotHelperTransport([], createRestrictedEnvironment())).toThrow();
++      expect(() => createSnapshotHelperTransport(['only-one'], createRestrictedEnvironment())).toThrow();
++      expect(() => createSnapshotHelperTransport(['one', 'two', 'three'], createRestrictedEnvironment())).toThrow();
++      expect(() => createSnapshotHelperTransport(['one', 'two'], createRestrictedEnvironment(), 'extra')).toThrow();
++    });
++
++    it.each([
++      'A===', 'abc', 'YW Jj', 'YWJj====', 'YWJj\n', 'A'.repeat(5_468),
++      Buffer.from([0xC3, 0x28]).toString('base64'), Buffer.from([0x00]).toString('base64'),
++    ])('rejects non-canonical or invalid UTF-8 marker Base64: %s', (encoded) => {
++      expect(() => decodeSnapshotMarkerTransport(encoded)).toThrow('Local D1 process failed');
++    });
++
++    it('keeps the fixed helper source responsible for removal, strict decoding, and marker comparisons', () => {
++      const transport = createSnapshotHelperTransport(SNAPSHOT_MARKERS, createRestrictedEnvironment());
++      const source = Buffer.from(transport.args[3], 'base64').toString('utf16le');
++      expect(source).toContain("GetEnvironmentVariable($repositoryEnvironmentName, 'Process')");
++      expect(source).toContain("SetEnvironmentVariable($repositoryEnvironmentName, $null, 'Process')");
++      expect(source).toContain("SetEnvironmentVariable($canonicalEnvironmentName, $null, 'Process')");
++      expect(source).toContain('[Convert]::FromBase64String($Encoded)');
++      expect(source).toContain('[System.Text.UTF8Encoding]::new($false, $true)');
++      expect(source).toContain('[Convert]::ToBase64String($bytes) -cne $Encoded');
++      expect(source).toContain('.CommandLine.Contains($repositoryMarker)');
++      expect(source).toContain('.CommandLine.Contains($canonicalMarker)');
++      expect(source).not.toMatch(/Invoke-Expression|iex\b/i);
++    });
++
++    function evaluateCleanup(faults: {
++      failedRemovals?: string[];
++      failedReads?: string[];
++      remaining?: string[];
++      rawFailure?: string;
++    } = {}) {
++      const calls: string[] = [];
++      let error: unknown;
++      try {
++        evaluateSnapshotCleanupContract({
++          remove(name: string) {
++            calls.push(name === repositoryEnvironmentName ? 'REMOVE_REPO' : 'REMOVE_STATE');
++            if (faults.failedRemovals?.includes(name)) throw new Error(faults.rawFailure ?? 'raw failure');
++          },
++          read(name: string) {
++            calls.push(name === repositoryEnvironmentName ? 'VERIFY_REPO' : 'VERIFY_STATE');
++            if (faults.failedReads?.includes(name)) throw new Error(faults.rawFailure ?? 'raw failure');
++            return faults.remaining?.includes(name) ? true : undefined;
++          },
++          aggregate() { calls.push('AGGREGATE_FAILURE'); },
++          decode() { calls.push('DECODE'); },
++          cim() { calls.push('CIM'); },
++        });
++      } catch (caught) { error = caught; }
++      return { calls, error };
++    }
++
++    it.each([
++      { failedRemovals: [repositoryEnvironmentName], label: 'first' },
++      { failedRemovals: [canonicalEnvironmentName], label: 'second' },
++      { failedRemovals: [repositoryEnvironmentName, canonicalEnvironmentName], label: 'both' },
++    ])('uses the production contract when $label removal fails', ({ failedRemovals }) => {
++      const result = evaluateCleanup({ failedRemovals });
++      expect(result.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
++        message: 'Local D1 process failed' });
++      expect(result.calls).toEqual([
++        'REMOVE_REPO', 'REMOVE_STATE', 'VERIFY_REPO', 'VERIFY_STATE', 'AGGREGATE_FAILURE',
++      ]);
++      expect(result.calls.filter((operation) => operation === 'REMOVE_REPO')).toHaveLength(1);
++      expect(result.calls.filter((operation) => operation === 'REMOVE_STATE')).toHaveLength(1);
++      expect(result.calls).not.toContain('DECODE');
++      expect(result.calls).not.toContain('CIM');
++    });
++
++    it('uses the production contract to check the second marker after the first verification fails', () => {
++      const result = evaluateCleanup({ failedReads: [repositoryEnvironmentName] });
++      expect(result.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
++        message: 'Local D1 process failed' });
++      expect(result.calls).toEqual([
++        'REMOVE_REPO', 'REMOVE_STATE', 'VERIFY_REPO', 'VERIFY_STATE', 'AGGREGATE_FAILURE',
++      ]);
++    });
++
++    it.each([repositoryEnvironmentName, canonicalEnvironmentName])(
++      'blocks decode and CIM through the production contract when %s remains', (remainingName) => {
++        const result = evaluateCleanup({ remaining: [remainingName] });
++        expect(result.error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
++          message: 'Local D1 process failed' });
++        expect(result.calls).not.toContain('DECODE');
++        expect(result.calls).not.toContain('CIM');
++      },
++    );
++
++    it('does not expose marker data, encoded data, or raw adapter failures', () => {
++      const sensitiveMarker = 'synthetic-marker-private';
++      const encodedMarker = Buffer.from(sensitiveMarker).toString('base64');
++      const result = evaluateCleanup({ failedRemovals: [repositoryEnvironmentName],
++        rawFailure: `raw-${sensitiveMarker}-${encodedMarker}` });
++      expect(String(result.error)).toBe('LocalD1ProcessError: Local D1 process failed');
++      expect(JSON.stringify(result.error)).not.toContain(sensitiveMarker);
++      expect(JSON.stringify(result.error)).not.toContain(encodedMarker);
++    });
++
++    it('executes the immutable production contract in the declared normal order', () => {
++      const result = evaluateCleanup();
++      expect(result.error).toBeUndefined();
++      expect(result.calls).toEqual(snapshotCleanupContractOperationIds());
++    });
++
++    it('renders the exact production EncodedCommand from the immutable contract', () => {
++      const transport = createSnapshotHelperTransport(SNAPSHOT_MARKERS, createRestrictedEnvironment());
++      const source = Buffer.from(transport.args[3], 'base64').toString('utf16le');
++      expect(source).toBe(renderSnapshotCleanupPowerShellSource());
++      expect(validateSnapshotCleanupPowerShellSource(source))
++        .toEqual(snapshotCleanupContractOperationIds());
++      expect(transport.args.slice(4)).toEqual([]);
++    });
++
++    function mutateOperation(source: string, operation: string,
++      mutate: (body: string) => string) {
++      const begin = `# MOTOWORKS-SNAPSHOT-CONTRACT:${operation}:BEGIN\n`;
++      const end = `\n# MOTOWORKS-SNAPSHOT-CONTRACT:${operation}:END`;
++      const start = source.indexOf(begin);
++      const finish = source.indexOf(end, start + begin.length);
++      expect(start).toBeGreaterThanOrEqual(0);
++      expect(finish).toBeGreaterThan(start);
++      const body = source.slice(start + begin.length, finish);
++      const changed = mutate(body);
++      expect(changed).not.toBe(body);
++      return `${source.slice(0, start + begin.length)}${changed}${source.slice(finish)}`;
++    }
++
++    it('rejects structural regressions in every security-critical contract boundary', () => {
++      const source = renderSnapshotCleanupPowerShellSource();
++      const removeRepoRethrow = mutateOperation(source, 'REMOVE_REPO', (body) =>
++        body.replace('catch { $markerTransportFailed = $true }', "catch { throw 'stop' }"));
++      const removeStateDeleted = mutateOperation(source, 'REMOVE_STATE', () => '');
++      const verifyRepoRethrow = mutateOperation(source, 'VERIFY_REPO', (body) =>
++        body.replace('catch { $markerTransportFailed = $true }', "catch { throw 'stop' }"));
++      const aggregateDisabled = mutateOperation(source, 'AGGREGATE_FAILURE', (body) =>
++        body.replace('if ($markerTransportFailed)', 'if ($false)'));
++      const decodeEarly = source.replace(
++        /(# MOTOWORKS-SNAPSHOT-CONTRACT:AGGREGATE_FAILURE:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:AGGREGATE_FAILURE:END)\n(# MOTOWORKS-SNAPSHOT-CONTRACT:DECODE:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:DECODE:END)/,
++        '$2\n$1');
++      const cimEarly = source.replace(
++        /(# MOTOWORKS-SNAPSHOT-CONTRACT:REMOVE_REPO:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:REMOVE_REPO:END)\n([\s\S]*)(# MOTOWORKS-SNAPSHOT-CONTRACT:CIM:BEGIN[\s\S]*?# MOTOWORKS-SNAPSHOT-CONTRACT:CIM:END)\n$/,
++        '$1\n$3\n$2');
++      for (const mutated of [removeRepoRethrow, removeStateDeleted, verifyRepoRethrow,
++        aggregateDisabled, decodeEarly, cimEarly]) {
++        expect(mutated).not.toBe(source);
++        expect(() => validateSnapshotCleanupPowerShellSource(mutated))
++          .toThrow('Local D1 process failed');
++      }
++    });
++
++    it('passes the fixed transport to fake spawn with safe stdio and no shell', async () => {
++      const helper = fakeHelper({ close: false });
++      const spawnImplementation = vi.fn((_executable: string, _args: readonly string[],
++        _options: Parameters<typeof spawn>[2]) => helper.child);
++      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
++        Date.now() + 250, spawnImplementation as unknown as typeof spawn);
++      helper.stdout.end('[]'); helper.stderr.end();
++      helper.child.emit('exit', 0, null); helper.child.emit('close', 0, null);
++      await expect(result).resolves.toEqual([]);
++      const [, args, options] = spawnImplementation.mock.calls[0]!;
++      expect(args).toHaveLength(4);
++      expect(args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand']);
++      expect(options).toMatchObject({ shell: false, detached: false, stdio: ['ignore', 'pipe', 'pipe'] });
++      expect(options).not.toHaveProperty('cwd');
++      expect(options?.env).toHaveProperty(repositoryEnvironmentName);
++      expect(options?.env).toHaveProperty(canonicalEnvironmentName);
++      expect(JSON.stringify(options?.env)).not.toContain('OPENAI_API_KEY');
++      expect(JSON.stringify(options?.env)).not.toContain('CLOUDFLARE_API_TOKEN');
++    });
++  });
++
+   it('requires the exact fixed local query or apply argument vector', () => {
+     const target = { wranglerBin: 'bin', databaseName: 'db', configPath: 'config', persistenceRoot: 'state' };
+     const query = { id: 'PREFLIGHT_SCHEMA', sql: 'SELECT fixed' };
+@@ -510,7 +755,7 @@ describe('local D1 async process supervisor security', () => {
+     'waits for helper close after a %s error and returns only a sanitized failure', async (streamName) => {
+       const helper = fakeHelper({ closeDelay: 45 });
+       let settled = false;
+-      const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
++      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+         Date.now() + 250, (() => helper.child) as typeof spawn).catch((error: unknown) => {
+         settled = true;
+         return error;
+@@ -536,7 +781,7 @@ describe('local D1 async process supervisor security', () => {
+   it('single-settles simultaneous helper stream errors after actual close', async () => {
+     const helper = fakeHelper({ closeDelay: 35 });
+     let settlements = 0;
+-    const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
++    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       Date.now() + 250, (() => helper.child) as typeof spawn).catch((error: unknown) => {
+       settlements += 1;
+       return error;
+@@ -557,7 +802,7 @@ describe('local D1 async process supervisor security', () => {
+ 
+   it('preserves invalid JSON as QUERY_RESULT_INVALID after confirmed helper close', async () => {
+     const helper = fakeHelper({ close: false });
+-    const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
++    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       Date.now() + 200, (() => helper.child) as typeof spawn);
+     helper.stdout.write('not-json');
+     helper.stdout.end();
+@@ -572,7 +817,7 @@ describe('local D1 async process supervisor security', () => {
+   it('fails safely at the existing helper deadline when close is never observed', async () => {
+     const helper = fakeHelper({ close: false });
+     const startedAt = Date.now();
+-    const result = runBoundedPowerShellJson('fixed', [], createRestrictedEnvironment(),
++    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       startedAt + 120, (() => helper.child) as typeof spawn);
+     helper.stdout.emit('error', new Error('private'));
+     await expect(result).rejects.toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
+@@ -638,8 +883,8 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+   function scenario(options: {
+     output?: string;
+     snapshot?: (call: number, root: ProcessRow, deadlineAt: number,
+-      diagnostic: Parameters<typeof runBoundedPowerShellJson>[5],
+-      firstObserved: Parameters<typeof runBoundedPowerShellJson>[6], snapshotStage: string) =>
++      diagnostic: Parameters<typeof runBoundedPowerShellJson>[4],
++      firstObserved: Parameters<typeof runBoundedPowerShellJson>[5], snapshotStage: string) =>
+       ProcessRow[] | Promise<ProcessRow[]>;
+     finish?: (child: ChildProcess, stdout: PassThrough, stderr: PassThrough) => void;
+     timeoutMs?: number;
+@@ -681,7 +926,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+ 
+   async function helperFailure(nonzero: boolean) {
+     const helper = fakeHelper({ close: false });
+-    const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
+     helper.stdout.end(nonzero ? '' : 'not-json');
+     helper.stderr.end();
+@@ -794,7 +1039,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+       firstObserved, snapshotStage) => {
+       if (call === 2) {
+         helper = fakeHelper({ closeDelay: 30 });
+-        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+           firstObserved, snapshotStage);
+         helper.stdout.emit('error', new Error('private helper first'));
+@@ -866,7 +1111,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+     const test = scenario({ output: 'not-json', snapshot: async (call, root, deadlineAt, diagnostic) => {
+       if (call === 4) {
+         helper = fakeHelper();
+-        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
+         queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
+         await result;
+@@ -890,7 +1135,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+         snapshot: async (call, root, deadlineAt, diagnostic) => {
+           if (call === 4) {
+             helper = fakeHelper({ close: false });
+-            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
+             queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
+             await result;
+@@ -919,7 +1164,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+         snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
+           if (call === 2) {
+             helper = fakeHelper({ close: false });
+-            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+               firstObserved, snapshotStage);
+             helper.stdout.emit('error', new Error('private initial helper stream'));
+@@ -949,7 +1194,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+         snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
+           if (call === 3) {
+             helper = fakeHelper({ close: false });
+-            const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+               firstObserved, snapshotStage);
+             helper.stdout.emit('error', new Error('private final helper stream'));
+@@ -977,7 +1222,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+       firstObserved, snapshotStage) => {
+       if (call === 2) {
+         helper = fakeHelper();
+-        const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
+           firstObserved, snapshotStage);
+         helper.stdout.emit('error', new Error('private closed helper stream'));
+@@ -1144,7 +1389,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+     vi.useFakeTimers();
+     try {
+       const helper = fakeHelper({ close: false });
+-      const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+         Date.now() + 120, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
+       helper.stdout.emit('error', new Error('private stream'));
+       await vi.advanceTimersByTimeAsync(121);
+@@ -1163,7 +1408,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+ 
+   it('keeps the first same-priority helper failure when another helper error follows', async () => {
+     const helper = fakeHelper();
+-    const result = runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
+     helper.stdout.emit('error', new Error('private first helper stream'));
+     helper.child.emit('error', new Error('private later helper process'));
+@@ -1203,7 +1448,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+   });
+ 
+   it('diagnoses helper spawn failure without exposing the thrown error', async () => {
+-    const error = await runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       Date.now() + 500, (() => { throw new Error('private spawn'); }) as typeof spawn)
+       .catch((failure: unknown) => failure);
+     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_SPAWN_FAILED' });
+@@ -1212,7 +1457,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+ 
+   it('diagnoses unavailable helper without attempting any executable fallback', async () => {
+     const spawnImplementation = vi.fn();
+-    const error = await runBoundedPowerShellJson('unused', [], {}, Date.now() + 500,
++    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, {}, Date.now() + 500,
+       spawnImplementation).catch((failure: unknown) => failure);
+     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_UNAVAILABLE' });
+     expect(spawnImplementation).not.toHaveBeenCalled();
+@@ -1220,7 +1465,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
+ 
+   it('diagnoses invalid helper deadline before spawn', async () => {
+     const spawnImplementation = vi.fn();
+-    const error = await runBoundedPowerShellJson('unused', [], createRestrictedEnvironment(),
++    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+       NaN, spawnImplementation).catch((failure: unknown) => failure);
+     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_DEADLINE_INVALID' });
+     expect(spawnImplementation).not.toHaveBeenCalled();
+diff --git a/tests/voice_ui.test.ts b/tests/voice_ui.test.ts
+index 9ca07de..0b208d2 100644
+--- a/tests/voice_ui.test.ts
++++ b/tests/voice_ui.test.ts
+@@ -6,6 +6,7 @@ import {
+   isVoiceFieldUncertain,
+   mergeVoiceNotes,
+   normalizeVoiceDraftResponse,
++  resolveVoiceDisabledReason,
+   safeVoiceErrorMessage,
+   voiceDraftOrderReference,
+   voiceDraftToForm,
+@@ -337,6 +338,99 @@ describe('C7 vehicle, response, and form boundaries', () => {
+     ).toBe(true);
+   });
+ 
++  it('녹음 가능하면 비활성 사유를 만들지 않는다', () => {
++    expect(
++      resolveVoiceDisabledReason({
++        vehicleId: 'vehicle:test',
++        vehicleShopId: 'yongjeon',
++        vehicleShopName: '진바이크 용전센터',
++        shopId: 'yongjeon',
++        isNewVehicle: false,
++        isBusy: false,
++      }),
++    ).toBeNull();
++  });
++
++  it('차량 미선택 비활성 사유는 차량 선택을 안내한다', () => {
++    const reason = resolveVoiceDisabledReason({
++      vehicleId: null,
++      vehicleShopId: null,
++      shopId: 'yongjeon',
++      isNewVehicle: false,
++      isBusy: false,
++    });
++    expect(reason).toContain('차량을 직접 선택');
++    expect(reason).not.toContain('지점');
++  });
++
++  it('신규 차량 비활성 사유는 기존 차량 선택을 안내한다', () => {
++    const reason = resolveVoiceDisabledReason({
++      vehicleId: null,
++      vehicleShopId: null,
++      shopId: 'yongjeon',
++      isNewVehicle: true,
++      isBusy: false,
++    });
++    expect(reason).toContain('신규 등록 차량');
++    expect(reason).toContain('기존 차량');
++  });
++
++  it('지점 불일치 비활성 사유는 차량 소속 지점명과 조치를 알려준다', () => {
++    const reason = resolveVoiceDisabledReason({
++      vehicleId: 'vehicle:test',
++      vehicleShopId: 'jayang',
++      vehicleShopName: '코아바이크 자양센터',
++      shopId: 'yongjeon',
++      isNewVehicle: false,
++      isBusy: false,
++    });
++    expect(reason).toContain('코아바이크 자양센터');
++    expect(reason).toContain('정비 지점');
++    expect(reason).not.toContain('차량을 직접 선택');
++  });
++
++  it('지점명이 없으면 지점 불일치 사유를 일반 문구로 대체한다', () => {
++    const reason = resolveVoiceDisabledReason({
++      vehicleId: 'vehicle:test',
++      vehicleShopId: 'jayang',
++      vehicleShopName: null,
++      shopId: 'yongjeon',
++      isNewVehicle: false,
++      isBusy: false,
++    });
++    expect(reason).toContain('다른 지점');
++    expect(reason).not.toContain('null');
++  });
++
++  it('처리 중 비활성 사유는 지점 불일치로 오인되지 않는다', () => {
++    const reason = resolveVoiceDisabledReason({
++      vehicleId: 'vehicle:test',
++      vehicleShopId: 'yongjeon',
++      vehicleShopName: '진바이크 용전센터',
++      shopId: 'yongjeon',
++      isNewVehicle: false,
++      isBusy: true,
++    });
++    expect(reason).toContain('음성 처리가 끝난 뒤에');
++    expect(reason).not.toContain('지점');
++  });
++
++  it('비활성 사유는 canRecordVoice 판정과 어긋나지 않는다', () => {
++    const cases = [
++      { vehicleId: 'vehicle:test', vehicleShopId: 'yongjeon', isNewVehicle: false, isBusy: false },
++      { vehicleId: null, vehicleShopId: null, isNewVehicle: false, isBusy: false },
++      { vehicleId: 'vehicle:test', vehicleShopId: 'jayang', isNewVehicle: false, isBusy: false },
++      { vehicleId: 'vehicle:test', vehicleShopId: 'yongjeon', isNewVehicle: true, isBusy: false },
++      { vehicleId: 'vehicle:test', vehicleShopId: 'yongjeon', isNewVehicle: false, isBusy: true },
++    ];
++    for (const partial of cases) {
++      const input = { ...partial, shopId: 'yongjeon' };
++      expect(resolveVoiceDisabledReason(input) === null).toBe(
++        canRecordVoice(input),
++      );
++    }
++  });
++
+   it('FormData에 명시적 shopId, vehicleId, audio, duration을 넣는다', () => {
+     const form = createVoiceDraftFormData({
+       shopId: 'yongjeon',
