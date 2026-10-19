@@ -130,6 +130,7 @@ export async function POST(request: Request) {
           extraction = await extractMaintenanceDocument({
             apiKey: geminiKey,
             model,
+            baseUrl: runtime.GEMINI_BASE_URL,
             documentId,
             fileName: file.name,
             mimeType: file.type,
