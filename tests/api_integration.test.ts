@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Miniflare } from 'miniflare';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as XLSX from 'xlsx';
 import { inspectLegacyWorkbook } from '../lib/excel';
 import {
   createSessionToken,
@@ -631,6 +632,208 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
         .first<{ total: number }>();
 
       expect(inspection.revenue).toBe(dbSum!.total);
+    });
+
+    it('POST /api/excel preview 모드는 기존 데이터를 변경하지 않고 구조만 반환한다', async () => {
+      const { POST: postExcel } = await import('../app/api/excel/route');
+
+      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+      const wb = XLSX.utils.book_new();
+      const orderRows = [
+        { 정비번호: 'O-PREV-1', 정비일: '2026-09-15', 매장: '진바이크 용전센터', 차종: 'PCX125', 합계금액: 50000 },
+      ];
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(orderRows), '정비내역');
+
+      const fileBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+      const formData = new FormData();
+      formData.append('file', new File([fileBytes], 'test_preview.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      formData.append('mode', 'preview');
+
+      const req = new Request('http://localhost:5173/api/excel', {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+        body: formData,
+      });
+
+      const res = await postExcel(req);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as any;
+      expect(json.orderCount).toBe(1);
+      expect(json.revenue).toBe(50000);
+      expect(json.verified).toBe(false);
+      expect(json.message).toContain('미리보기');
+    });
+
+    it('POST /api/excel commit 모드는 엑셀 데이터를 DB에 적재하고 동일 파일 재요청 시 중복 스킵한다', async () => {
+      const { POST: postExcel } = await import('../app/api/excel/route');
+
+      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+      const wb = XLSX.utils.book_new();
+      const orderRows = [
+        {
+          정비번호: 'O-COMM-101',
+          정비일: '2026-09-18',
+          매장: '진바이크 용전센터',
+          고객명: '엑셀테스트고객',
+          차종: '혼다 PCX125',
+          차량번호: '99가 1111',
+          합계금액: 75000,
+        },
+        {
+          정비번호: 'O-COMM-102',
+          정비일: '2026-09-18',
+          매장: '진바이크 용전센터',
+          고객명: '엑셀테스트고객2',
+          차종: '야마하 NMAX',
+          차량번호: '88나 2222',
+          합계금액: 130000,
+        },
+      ];
+      const itemRows = [
+        { 정비번호: 'O-COMM-101', 작업명: '엔진오일 및 필터 교환', 금액: 75000 },
+        { 정비번호: 'O-COMM-102', 작업명: '구동계 점검', 금액: 130000 },
+      ];
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(orderRows), '정비내역');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(itemRows), '정비항목');
+
+      const fileBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+
+      // 1회차: 신규 적재
+      const formData1 = new FormData();
+      formData1.append('file', new File([fileBytes], 'test_commit.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      formData1.append('mode', 'commit');
+
+      const req1 = new Request('http://localhost:5173/api/excel', {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+        body: formData1,
+      });
+
+      const res1 = await postExcel(req1);
+      expect(res1.status).toBe(200);
+      const json1 = (await res1.json()) as any;
+      expect(json1.insertedCount).toBe(2);
+      expect(json1.skippedCount).toBe(0);
+      expect(json1.errorCount).toBe(0);
+
+      // DB 적재 및 PII 암호화 확인
+      const ordersInDb = await d1
+        .prepare(`SELECT * FROM service_orders WHERE idempotency_key LIKE 'excel:%'`)
+        .all<any>();
+      expect(ordersInDb.results.length).toBeGreaterThanOrEqual(2);
+
+      // 차량 번호판이 암호화(v1:...)되어 저장되었는지 확인
+      const vehiclesInDb = await d1
+        .prepare(`SELECT * FROM vehicles WHERE plate_hash IS NOT NULL AND plate_encrypted IS NOT NULL`)
+        .all<any>();
+      expect(vehiclesInDb.results.length).toBeGreaterThanOrEqual(2);
+      for (const v of vehiclesInDb.results) {
+        expect(v.plate_encrypted).toMatch(/^v1:/);
+      }
+
+      // 2회차: 동일 파일 재전송 -> idempotency_key에 의해 2건 모두 skippedCount로 처리
+      const formData2 = new FormData();
+      formData2.append('file', new File([fileBytes], 'test_commit.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      formData2.append('mode', 'commit');
+
+      const req2 = new Request('http://localhost:5173/api/excel', {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+        body: formData2,
+      });
+
+      const res2 = await postExcel(req2);
+      expect(res2.status).toBe(200);
+      const json2 = (await res2.json()) as any;
+      expect(json2.insertedCount).toBe(0);
+      expect(json2.skippedCount).toBe(2);
+      expect(json2.errorCount).toBe(0);
+    });
+
+    it('POST /api/excel commit 모드는 음수 및 1억원 초과 금액 행을 거부하고 errors에 기록한다', async () => {
+      const { POST: postExcel } = await import('../app/api/excel/route');
+
+      const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+      const wb = XLSX.utils.book_new();
+      const orderRows = [
+        {
+          정비번호: 'O-ERR-NEG',
+          정비일: '2026-09-19',
+          매장: '진바이크 용전센터',
+          고객명: '음수고객',
+          차종: 'PCX',
+          합계금액: -10000, // 음수 금액 거부 대상
+        },
+        {
+          정비번호: 'O-ERR-MAX',
+          정비일: '2026-09-19',
+          매장: '진바이크 용전센터',
+          고객명: '초과고객',
+          차종: '골드윙',
+          합계금액: 200_000_000, // 1억원 초과 거부 대상
+        },
+      ];
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(orderRows), '정비내역');
+
+      const fileBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+      const formData = new FormData();
+      formData.append('file', new File([fileBytes], 'test_errors.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+      formData.append('mode', 'commit');
+
+      const req = new Request('http://localhost:5173/api/excel', {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+        body: formData,
+      });
+
+      const res = await postExcel(req);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as any;
+      expect(json.insertedCount).toBe(0);
+      expect(json.errorCount).toBe(2);
+      expect(json.errors).toHaveLength(2);
+      expect(json.errors[0].error).toContain('유효하지 않은 금액');
+    });
+
+    it('POST /api/excel은 excel_import 권한이 없는 사용자(viewer)를 403으로 거부한다', async () => {
+      const { POST: postExcel } = await import('../app/api/excel/route');
+
+      const viewerUserId = 'user:test-viewer-excel';
+      const viewerEmail = 'viewer-excel@test.local';
+      const now = Date.now();
+
+      await d1
+        .prepare(
+          `INSERT OR REPLACE INTO users (id, organization_id, external_user_id, email, display_name, status, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, '뷰어', 'active', ?5, ?5)`,
+        )
+        .bind(viewerUserId, ORGANIZATION_ID, 'ext:viewer-excel', viewerEmail, now)
+        .run();
+
+      await d1
+        .prepare(
+          `INSERT OR REPLACE INTO user_shop_roles (id, organization_id, user_id, shop_id, role, role_id, created_at, updated_at)
+           VALUES ('usr_role_excel_viewer', ?1, ?2, 'yongjeon', 'viewer', 'role:viewer', ?3, ?3)`,
+        )
+        .bind(ORGANIZATION_ID, viewerUserId, now)
+        .run();
+
+      const viewerCookie = await createAuthCookie(viewerUserId, viewerEmail);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ 합계: 10000 }]), '정비내역');
+
+      const fileBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+      const formData = new FormData();
+      formData.append('file', new File([fileBytes], 'test.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+
+      const req = new Request('http://localhost:5173/api/excel', {
+        method: 'POST',
+        headers: { Cookie: viewerCookie },
+        body: formData,
+      });
+
+      const res = await postExcel(req);
+      expect(res.status).toBe(403);
     });
   });
 

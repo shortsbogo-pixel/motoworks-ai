@@ -855,6 +855,7 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
               documents={documents}
               stats={dashboardStats}
               setNotice={setNotice}
+              onRefresh={refreshAllData}
             />
           )}
           {view === 'users' && (
@@ -3174,24 +3175,37 @@ function ExcelView({
   documents,
   stats,
   setNotice,
+  onRefresh,
 }: {
   documents: ReviewDocument[];
   stats: DashboardStats | null;
   setNotice: (value: string) => void;
+  onRefresh?: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isCommitting, setIsCommitting] = useState(false);
+  const [commitResult, setCommitResult] = useState<{
+    insertedCount: number;
+    skippedCount: number;
+    errorCount: number;
+  } | null>(null);
   const [result, setResult] = useState<{
     sheetNames: string[];
     missingSheets: string[];
     orderCount: number;
     revenue: number;
   } | null>(null);
+
   const onImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    setSelectedFile(file);
+    setCommitResult(null);
     try {
       const form = new FormData();
       form.append('file', file);
+      form.append('mode', 'preview');
       const res = await fetch('/api/excel', {
         method: 'POST',
         body: form,
@@ -3211,7 +3225,7 @@ function ExcelView({
           revenue: typeof struct.revenue === 'number' ? struct.revenue : 0,
         });
         setNotice(
-          `${file.name} 서버 구조 검사를 완료했습니다 (${(struct.sheetNames || []).length}개 시트 검증, ${struct.orderCount ?? 0}건).`,
+          `${file.name} 서버 구조 검사를 완료했습니다 (${(struct.sheetNames || []).length}개 시트 검증, ${struct.orderCount ?? 0}건). 아래 [DB 저장/적재 확정] 버튼을 누르면 실제 DB에 반영됩니다.`,
         );
       } else {
         const { inspectLegacyWorkbook } = await import('@/lib/excel');
@@ -3222,6 +3236,37 @@ function ExcelView({
       }
     } catch {
       setNotice('엑셀을 읽지 못했습니다. 파일 형식과 암호 설정을 확인하세요.');
+    }
+  };
+
+  const handleCommit = async () => {
+    if (!selectedFile) return;
+    setIsCommitting(true);
+    try {
+      const form = new FormData();
+      form.append('file', selectedFile);
+      form.append('mode', 'commit');
+      const res = await fetch('/api/excel', {
+        method: 'POST',
+        body: form,
+      });
+      const data = (await res.json()) as Record<string, unknown>;
+      if (res.ok) {
+        const inserted = Number(data.insertedCount) || 0;
+        const skipped = Number(data.skippedCount) || 0;
+        const errors = Number(data.errorCount) || 0;
+        setCommitResult({ insertedCount: inserted, skippedCount: skipped, errorCount: errors });
+        setNotice(
+          `DB 적재 완료: 신규 ${inserted}건 등록, 중복 ${skipped}건 건너뜀${errors > 0 ? `, 오류 ${errors}건` : ''}.`,
+        );
+        if (onRefresh) onRefresh();
+      } else {
+        setNotice(String(data.error || '엑셀 DB 적재 중 오류가 발생했습니다.'));
+      }
+    } catch {
+      setNotice('엑셀 DB 적재 통신에 실패했습니다.');
+    } finally {
+      setIsCommitting(false);
     }
   };
 
@@ -3248,7 +3293,7 @@ function ExcelView({
         </div>
         <h2 className="mt-5 text-xl font-extrabold">기존 엑셀 가져오기</h2>
         <p className="mt-2 text-sm leading-6 text-[#657a75]">
-          원본을 덮어쓰지 않고 시트 구조·건수·매출을 먼저 검사합니다.
+          원본을 덮어쓰지 않고 시트 구조·건수·매출을 먼저 검사한 뒤 안전하게 DB에 적재합니다.
         </p>
         <input
           aria-label="기존 엑셀 선택"
@@ -3277,6 +3322,30 @@ function ExcelView({
                   : '없음 (5개 표준/실무 시트 매칭 완료)'
               }
             />
+            {selectedFile && result.orderCount > 0 && (
+              <div className="mt-4 border-t border-[#d9e6e3] pt-4">
+                <Button
+                  className="w-full rounded-xl bg-amber-500 font-bold text-slate-950 hover:bg-amber-400"
+                  disabled={isCommitting}
+                  onClick={handleCommit}
+                >
+                  {isCommitting ? (
+                    <div className="flex items-center gap-2">
+                      <Spinner className="h-4 w-4" />
+                      <span>DB 적재 중...</span>
+                    </div>
+                  ) : (
+                    <span>DB 저장/적재 확정 ({result.orderCount}건)</span>
+                  )}
+                </Button>
+              </div>
+            )}
+            {commitResult && (
+              <div className="mt-3 rounded-lg bg-emerald-500/10 p-2.5 text-xs font-semibold text-emerald-800">
+                적재 결과: 신규 {commitResult.insertedCount}건 / 중복 건너뜀 {commitResult.skippedCount}건
+                {commitResult.errorCount > 0 && ` / 오류 ${commitResult.errorCount}건`}
+              </div>
+            )}
           </div>
         )}
       </section>

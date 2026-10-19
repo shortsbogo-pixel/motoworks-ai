@@ -209,3 +209,154 @@ export function inspectLegacyWorkbook(data: ArrayBuffer) {
     revenue,
   };
 }
+
+export type ParsedExcelOrderRow = {
+  rowNumber: number;
+  rawOrderNumber: string | null;
+  serviceDate: string; // YYYY-MM-DD
+  shopName: string | null;
+  customerName: string;
+  vehicleModel: string;
+  plateText: string;
+  amount: number;
+  serviceItemName: string;
+  isRental: boolean;
+};
+
+function normalizeExcelDate(value: unknown): string {
+  if (!value) {
+    const today = new Date();
+    return today.toISOString().slice(0, 10);
+  }
+  if (value instanceof Date) {
+    return value.toISOString().slice(0, 10);
+  }
+  if (typeof value === 'number') {
+    // Excel serial date to JS Date
+    // Excel base date: 1899-12-30 (accounting for 1900 leap year bug)
+    const date = new Date(Math.round((value - 25569) * 86400 * 1000));
+    if (!isNaN(date.getTime())) {
+      return date.toISOString().slice(0, 10);
+    }
+  }
+  const str = String(value).trim();
+  // YYYY-MM-DD or YYYY.MM.DD or YYYY/MM/DD
+  const match = str.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})/);
+  if (match) {
+    const y = match[1];
+    const m = match[2].padStart(2, '0');
+    const d = match[3].padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  // Fallback to YYYYMMDD
+  const compactMatch = str.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (compactMatch) {
+    return `${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`;
+  }
+  return str.slice(0, 10);
+}
+
+export function parseLegacyOrderRows(data: ArrayBuffer): {
+  rows: ParsedExcelOrderRow[];
+  itemMap: Map<string, string>; // orderId -> item name
+} {
+  const workbook = XLSX.read(data, { type: 'array' });
+  const itemMap = new Map<string, string>();
+
+  // 정비항목 시트가 있으면 정비번호 -> 작업명 매핑 수집
+  const itemSheetName = findMatchingSheetName(workbook.SheetNames, '정비항목');
+  if (itemSheetName && workbook.Sheets[itemSheetName]) {
+    const rawItems = XLSX.utils.sheet_to_json<Record<string, unknown>>(
+      workbook.Sheets[itemSheetName],
+    );
+    for (const r of rawItems) {
+      const orderNo = String(r['정비번호'] ?? r['접수번호'] ?? r['번호'] ?? '').trim();
+      const itemName = String(r['작업명'] ?? r['작업항목'] ?? r['항목명'] ?? r['정비항목'] ?? '').trim();
+      if (orderNo && itemName && !itemMap.has(orderNo)) {
+        itemMap.set(orderNo, itemName);
+      }
+    }
+  }
+
+  const orderSheetName = findMatchingSheetName(workbook.SheetNames, '정비내역');
+  if (!orderSheetName || !workbook.Sheets[orderSheetName]) {
+    return { rows: [], itemMap };
+  }
+
+  const rawRows = XLSX.utils
+    .sheet_to_json<Record<string, unknown>>(workbook.Sheets[orderSheetName])
+    .filter((r) =>
+      Object.values(r).some((v) => v !== null && v !== undefined && v !== ''),
+    );
+
+  const parsed: ParsedExcelOrderRow[] = [];
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const r = rawRows[i];
+    const rawOrderNo = r['정비번호'] ?? r['접수번호'] ?? r['번호'] ?? null;
+    const orderNoStr = rawOrderNo ? String(rawOrderNo).trim() : null;
+
+    const rawDate = r['정비일'] ?? r['정비일자'] ?? r['접수일'] ?? r['일자'] ?? r['날짜'];
+    const serviceDate = normalizeExcelDate(rawDate);
+
+    const rawShop = r['매장'] ?? r['지점'] ?? r['센터'] ?? r['매장명'] ?? null;
+    const shopName = rawShop ? String(rawShop).trim() : null;
+
+    const rawCustomer = r['고객명'] ?? r['고객'] ?? r['고객ID'] ?? r['이름'] ?? r['차주'];
+    const customerName = rawCustomer ? String(rawCustomer).trim() : '엑셀 일괄등록 고객';
+
+    const rawVehicle = r['차종'] ?? r['모델'] ?? r['차량모델'] ?? r['차량'];
+    const vehicleModel = rawVehicle ? String(rawVehicle).trim() : '차종 미확인';
+
+    const rawPlate = r['차량번호'] ?? r['번호판'] ?? r['등록번호'] ?? r['차번'] ?? r['플레이트'];
+    const plateText = rawPlate ? String(rawPlate).trim() : '';
+
+    const rawAmount =
+      r['합계금액'] ??
+      r['합계'] ??
+      r['금액'] ??
+      r['총금액'] ??
+      r['총액'] ??
+      r['결제금액'] ??
+      r['결제액'] ??
+      r['매출금액'] ??
+      r['매출액'] ??
+      r['공임'] ??
+      r['수리비'] ??
+      r['수리금액'] ??
+      0;
+
+    let amount = 0;
+    if (typeof rawAmount === 'number') {
+      amount = Math.round(rawAmount);
+    } else if (typeof rawAmount === 'string') {
+      const isNegative = /[-−－]/.test(rawAmount);
+      const digits = rawAmount.replace(/[^\d]/g, '');
+      const parsedVal = digits ? Number(digits) : 0;
+      amount = isNegative ? -parsedVal : parsedVal;
+    }
+
+    const itemName =
+      (orderNoStr && itemMap.get(orderNoStr)) ||
+      (r['작업명'] ?? r['작업항목'] ?? r['정비항목'] ?? r['수리내역'] ?? '정비 작업');
+
+    const statusVal = String(r['승인상태'] ?? r['상태'] ?? r['구분'] ?? '');
+    const isRental = statusVal.includes('렌트') || statusVal.includes('리스') || amount === 0;
+
+    parsed.push({
+      rowNumber: i + 1,
+      rawOrderNumber: orderNoStr,
+      serviceDate,
+      shopName,
+      customerName,
+      vehicleModel,
+      plateText,
+      amount,
+      serviceItemName: String(itemName).trim() || '정비 작업',
+      isRental,
+    });
+  }
+
+  return { rows: parsed, itemMap };
+}
+

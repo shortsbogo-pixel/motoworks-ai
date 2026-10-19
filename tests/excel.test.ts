@@ -4,6 +4,7 @@ import {
   buildLegacyWorkbook,
   inspectLegacyWorkbook,
   LEGACY_SHEET_NAMES,
+  parseLegacyOrderRows,
 } from '../lib/excel';
 import { expectedReviewDocuments } from '../lib/mock-data';
 
@@ -76,5 +77,51 @@ describe('엑셀 호환', () => {
     expect(result.orderCount).toBe(3);
     expect(result.revenue).toBe(555000);
   });
+
+  it('parseLegacyOrderRows가 정비항목 작업명을 정비번호 기준으로 매핑하고 필드를 정상 파싱한다', () => {
+    const wb = XLSX.utils.book_new();
+    const orderRows = [
+      {
+        정비번호: 'O-201',
+        정비일: '2026-09-10',
+        매장: '진바이크 용전센터',
+        고객명: '김철수',
+        차종: '혼다 PCX125',
+        차량번호: '12가 3456',
+        합계금액: '120,000원',
+      },
+      {
+        정비번호: 'O-202',
+        정비일: '2026-09-11',
+        매장: '코아바이크 자양센터',
+        고객명: '이영희',
+        차종: '야마하 NMAX125',
+        차량번호: '서울 용산 나 7890',
+        합계금액: -5000, // 음수 금액
+      },
+    ];
+    const itemRows = [
+      { 정비번호: 'O-201', 작업명: '구동계 벨트 교환', 금액: 120000 },
+      { 정비번호: 'O-202', 작업명: '엔진오일 교환', 금액: -5000 },
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(orderRows), '정비내역');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(itemRows), '정비항목');
+
+    const bytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+    const { rows, itemMap } = parseLegacyOrderRows(bytes);
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0].rawOrderNumber).toBe('O-201');
+    expect(rows[0].serviceDate).toBe('2026-09-10');
+    expect(rows[0].customerName).toBe('김철수');
+    expect(rows[0].vehicleModel).toBe('혼다 PCX125');
+    expect(rows[0].plateText).toBe('12가 3456');
+    expect(rows[0].amount).toBe(120000);
+    expect(rows[0].serviceItemName).toBe('구동계 벨트 교환');
+
+    expect(rows[1].amount).toBe(-5000);
+    expect(itemMap.get('O-201')).toBe('구동계 벨트 교환');
+  });
 });
+
 
