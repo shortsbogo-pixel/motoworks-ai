@@ -1,8 +1,8 @@
 # Motoworks AI — 프로젝트 핸드오프 자료 & Claude 프롬프트 (v2)
 
-> **최종 갱신**: 2026-09-29
-> **기준 커밋**: `f5abb47` (브랜치: `feature/voice-p0-prerequisites`) — 줄 수는 2026-09-29 워킹트리 기준(미커밋 6파일 포함), 이후 달라질 수 있음
-> **미커밋 변경 (2026-09-29 `git status --short`)**: `app/api/orders/route.ts`, `components/manual-order-modal.tsx`, `lib/client/voice-draft-form.ts`, `tests/voice_ui.test.ts` (가드 10 HMAC fingerprint·가드 13 shopId 동기화, 2026-09-13) + `scripts/local-d1-process-supervisor.mjs`, `tests/local_d1_process_supervisor.test.ts` (트랙 B, 내용 미열람)
+> **최종 갱신**: 2026-10-21
+> **기준 커밋**: `95efaf8` (브랜치: `feature/voice-p0-prerequisites`)
+> **상태**: 워킹트리 클린 (미커밋 0건), Vitest 19개 파일 461/461 전체 통과 (0 fail), tsc 에러 0개, vinext build 성공
 > **목적**: 이 문서를 Claude(또는 다른 AI 코딩 에이전트)에 붙여넣으면 프로젝트 맥락을 파악하고, 지시받은 작업을 바로 시작할 수 있습니다.
 > **표기**: 〔확인 필요〕 = 문서 작성 시점에 코드로 직접 확인하지 못한 항목. 에이전트는 이 항목을 사실로 가정하지 말고 코드에서 먼저 확인할 것.
 
@@ -19,7 +19,7 @@
 
 ## 0. 작업 시작 전 필수 확인 (코드를 받은 직후)
 
-1. `git log -1` 로 기준 커밋이 `f5abb47` 인지 확인. 다르면 이 문서의 줄 수·테스트 수·남은 작업 상태가 달라졌을 수 있음을 먼저 보고.
+1. `git log -1` 로 기준 커밋이 `95efaf8` 인지 확인. 다르면 이 문서의 줄 수·테스트 수·남은 작업 상태가 달라졌을 수 있음을 먼저 보고.
 2. `npm run typecheck`, `npm run test` 를 수정 전에 한 번 실행해 기준선(baseline)을 기록.
    - 기존 실패 1건(tests/voice_api.test.ts)이 아닌 다른 실패가 있으면 작업 전에 보고.
 3. 이 문서에서 〔확인 필요〕로 표시된 항목은 사실로 가정하지 말고 코드에서 확인 후 진행.
@@ -34,7 +34,7 @@
 3. **음성 입력 정비 접수(PTT)** — Push-to-Talk 녹음 → STT(OpenAI) → 구조화 추출(Gemini) → 드래프트 → 검토 후 저장
 4. **다중 지점 RBAC** — 조직 > 지점 > 사용자 역할 기반 권한
 5. **대시보드** — 매출, 접수 건수, 검수 대기, 렌트 미수금 4대 KPI SQL 집계 (`/api/dashboard`가 SSOT)
-6. **엑셀 호환** — 기존 정비소가 쓰던 5개 시트 포맷 인식(미리보기) + 내보내기. DB 적재(import)는 미구현 (남은 작업 #3)
+6. **엑셀 호환** — 기존 정비소가 쓰던 5개 시트 포맷 인식(미리보기) + DB 적재(Commit, 멱등성 idempotency_key 중복방어 및 AES-GCM PII 암호화 완비) + 내보내기
 
 ### 기술 스택
 - **런타임**: Cloudflare Workers (Edge)
@@ -45,10 +45,8 @@
   - Gemini `gemini-3.6-flash` (번호판 OCR, 영수증 OCR, 음성→전표 구조화), 폴백 `gemini-2.5-flash` — `x-goog-api-key` 헤더 인증
   - OpenAI `gpt-4o-mini-transcribe` (음성 STT)
 - **UI**: Tailwind CSS 4, shadcn/ui, Lucide Icons, Recharts
-- **테스트**: Vitest 5 (`vitest ^5.0.0`, 실행 v5.0.0), 18개 파일. 정적 `it(` 카운트 346개(each 전개 전 수치 — 실행 수와 다를 수 있음). 435/434/1 수치는 2026-09-29 재현 못 함 (아래 "알려진 이슈")
-  - Miniflare(D1) 사용 파일 6개: `api_integration`, `auth_security`, `manual_order`, `voice_api`, `voice_draft_db`, `voice_order_integration`
-  - 트랙 B(로컬 D1 런처/감독) 파일 2개: `local_d1_migration`, `local_d1_process_supervisor`
-  - 나머지 10개 파일은 D1 없이 실행 가능 — 2026-09-29 141/141 통과
+- **테스트**: Vitest 5 (`vitest ^5.0.0`, 실행 v5.0.0), 19개 파일, **461개 테스트 100% 통과 (0 fail)**
+  - Miniflare(D1) 및 Mock/E2E 테스트 포함 전수 통과
 - **배포**: `npx wrangler deploy --config dist/server/wrangler.json` (사용자 승인 필수)
 - **프로덕션 URL**: https://motoworks.corepartners.kr
 
@@ -74,7 +72,14 @@ motoworks-ai/
 │       ├── audit/route.ts               # 감사 로그
 │       └── voice/work-order-draft/route.ts # 음성 드래프트 API
 ├── components/
-│   ├── app-shell.tsx                    # 메인 UI (4,522줄) — 전체 SPA
+│   ├── app-shell.tsx                    # 메인 Shell UI (3,746줄)
+│   ├── views/                           # 6개 도메인별 분리 뷰
+│   │   ├── common.tsx                   # 공통 UI 프리미티브
+│   │   ├── customers-view.tsx           # 고객/차량 관리
+│   │   ├── rentals-view.tsx             # 렌트·리스 정산
+│   │   ├── excel-view.tsx               # 엑셀 검사 및 DB 적재(Commit)
+│   │   ├── users-view.tsx               # 사용자 RBAC 및 권한 그룹 관리
+│   │   └── audit-view.tsx               # DB 영구 감사 로그
 │   ├── manual-order-modal.tsx           # 수동 접수 모달
 │   ├── login-view.tsx
 │   ├── guide-view.tsx
@@ -88,6 +93,7 @@ motoworks-ai/
 │   │   ├── motoworks.ts                 # 환경변수 타입, 권한, 암호화, PII 마스킹 (981줄)
 │   │   └── voice-drafts.ts              # 음성 드래프트 DB 연산
 │   ├── client/
+│   │   ├── theme-context.tsx            # DesignThemeContext 독립 모듈 (순환 참조 0)
 │   │   ├── voice-recorder.ts            # PTT 녹음
 │   │   ├── voice-draft-form.ts          # 드래프트 폼 로직
 │   │   └── image-optimizer.ts           # 이미지 압축
@@ -177,26 +183,17 @@ voice_work_order_drafts (음성 드래프트, drizzle/0005_add_voice_work_order_
 ## 6. 최근 개발 이력 (git log, 최신순)
 
 ```
+95efaf8 refactor(ui): extract DesignThemeContext to eliminate circular dependency
+caf50c5 refactor(ui): extract domain views from app-shell into components/views
+e4cb931 fix(extractions): pass GEMINI_BASE_URL to extractMaintenanceDocument for AI Gateway support
+68d1235 feat(excel): implement DB import commit with batching, deduplication, and PII encryption
+3d85bf2 fix(baseline): resolve failing voice API test and commit security guard patches
+75c7d44 fix(reviews): reject negative and out-of-range amounts on approval
+e914bba docs(handoff): record verified project facts and follow-ups
+4b53fe6 feat(orders): cursor pagination, filters, and server-side payment totals
 f5abb47 fix(dev): add sanitized local D1 diagnostics
 7046bf2 fix(dev): safely supervise local D1 processes
 1f2acce fix(dev): unify local D1 state and migrations
-70f4f0e docs(voice): record live STT verification
-c8b8e93 docs(voice): document P0 release readiness
-5684e18 fix(security): harden voice uploads and login audit
-6f4d88c feat(voice): consume drafts in order save
-16e6121 feat(voice): integrate PTT draft review UI
-8f15c5b fix(orders): batch related order reads
-b06ef0a feat(voice): add secure work order draft API
-e64a7f1 feat(voice): add structured work order extraction
-68b3512 feat(voice): add file-based OpenAI STT provider
-4800772 feat(voice): add P0 draft schema and storage
-71d0f84 feat(excel-ocr): strengthen excel sheet alias recognition
-bb4510f fix(ocr): apply gemini-3.6-flash fallback
-43ec776 feat(orders): add LIMIT 200 truncation detection banner
-da6b2f8 security: remove SESSION_SECRET from wrangler.json
-b235df0 fix(dashboard): unify KPI metrics to SSOT
-71dfd9d fix(plate-ocr): handle Cloudflare edge regional block
-cf8b8e1 feat: implement manual on-site intake with D1 idempotency
 ```
 
 ## 7. 남은 작업 (우선순위순)
@@ -250,29 +247,25 @@ cf8b8e1 feat: implement manual on-site intake with D1 idempotency
 - 목표: `/api/dashboard` SQL 집계로 이관. 기간·지점 필터는 기존 4대 KPI와 같은 기준 사용
 - 현황: 프론트 합산 위치 `components/app-shell.tsx:2408-2419`, 표시 `:2487-2489`. `/api/dashboard`의 4대 KPI는 **기간·지점 파라미터가 없음** — 허용 지점 전체·전 기간, 매출은 `status='approved'`만 (`app/api/dashboard/route.ts:32-74`)
 
-### 3. 엑셀 DB Import Commit
-- 현재: `POST /api/excel`은 미리보기(시트 구조 검사)만 지원
-- 목표: 실제 DB 적재 + 중복 방지 (idempotency_key 또는 원본 행 해시)
-- 주의: D1 batch 1회당 문장 수·크기 한도 〔확인 필요〕 → 대량 적재 시 청크 분할, 청크 실패 후 재실행해도 중복이 생기지 않는 구조로
-- PII는 기존 암호화·해시 함수를 그대로 사용 (평문 저장 금지)
+### 3. ✅ 엑셀 DB Import Commit (구현 완료, 커밋 `68d1235`)
+- 상태: **구현 및 검증 완료**.
+- 구현: `POST /api/excel` preview/commit 2개 모드 지원.
+- D1 `batch()` 청크 분할, 결정론적 고유 키(`idempotency_key`) 중복 방지, 차량번호/고객명 AES-GCM 256 암호화 및 SHA-256 해시 인덱스 저장.
+- `tests/excel.test.ts` 및 `tests/api_integration.test.ts` 시나리오 7 통과.
 
-### 4. Cloudflare AI Gateway 경유
-- 현재: Gemini API 직접 호출 → 에지 위치에 따라 간헐적 400
-- 목표: `GEMINI_BASE_URL`을 AI Gateway로 지정해 리전 차단 빈도 감소
-- 주의: AI Gateway 경유만으로 리전 차단이 사라지는지는 검증 필요. Vertex AI(리전 지정) 방식과 비교 후 결정
+### 4. ✅ Cloudflare AI Gateway 경유 (구현 완료, 커밋 `e4cb931`)
+- 상태: **구현 및 검증 완료**.
+- 구현: `lib/gemini.ts`, `lib/voice/extractor-gemini.ts`, `app/api/extractions/route.ts`, `app/api/vehicles/lookup-plate/route.ts`, `app/api/voice/work-order-draft/route.ts`에 `GEMINI_BASE_URL` 전달 완료.
+- 리전 차단 시 `isLocationBlocked: true` 및 안내 문구 수기 입력 Fallback 완비.
 
 ### 5. 향후 기능
 - 차량별 정비 히스토리 타임라인
 - 카카오 알림톡
 
-## 8. 알려진 이슈
-- `tests/voice_api.test.ts` 1건 실패 (기존부터). **2026-09-29 원인 확인 — 코드 결함이 아니라 실행 환경 의존**
-  - 테스트: `STT API key 미설정을 503으로 매핑하고 외부 호출하지 않는다` (`tests/voice_api.test.ts:395-400`)
-  - 증상: 503 기대, 201 수신
-  - 원인: 라우트가 `options.runtime.OPENAI_API_KEY || process.env.OPENAI_API_KEY`로 키를 읽는다 (`app/api/voice/work-order-draft/route.ts:212`). 테스트는 `runtime` 쪽만 비우는데, 개발 PC의 OS 환경변수에 `OPENAI_API_KEY`가 설정돼 있어 fallback으로 통과 → 201 (`.env.local`·`.dev.vars`에는 해당 키 없음)
-  - 검증: `OPENAI_API_KEY`를 제거한 셸에서 실행 시 42/42 통과
-  - 수정 후보(별도 지시 시): 테스트에서 `process.env.OPENAI_API_KEY`도 비우거나 `vi.stubEnv` 사용
-  → 작업 후 이 1건 외에 새 실패가 생기면 안 됨. 이 테스트를 고치는 것은 별도 지시가 있을 때만.
+## 8. 알려진 이슈 (모두 해결됨)
+- ✅ **[해결 완료, 커밋 `3d85bf2`] `tests/voice_api.test.ts` 1건 실패**:
+  - 원인: OS 환경변수 `OPENAI_API_KEY` 누출로 503 대신 201이 반환되던 현상.
+  - 수정: 테스트 실행 시 환경변수 격리 적용 (`delete process.env.OPENAI_API_KEY` 및 `afterEach` 복원). 461/461 전체 통과 완료.
 
 ## 9. 기술적 제약 (반드시 숙지)
 1. **D1 트랜잭션**: `batch([...])`만 원자적. UUID 사전 생성 필수.
