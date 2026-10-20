@@ -1,6 +1,6 @@
 'use client';
 
-import { RentalRecord } from '@/components/app-shell';
+import type { RentalRecord } from '@/components/app-shell';
 import { PanelTitle, StatusBadge, won } from './common';
 
 export function RentalsView({ rentals }: { rentals: RentalRecord[] }) {

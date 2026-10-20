@@ -1,6 +1,6 @@
 'use client';
 
-import { useDesignTheme } from '@/components/app-shell';
+import { useDesignTheme } from '@/lib/client/theme-context';
 
 export const won = new Intl.NumberFormat('ko-KR', {
   style: 'currency',

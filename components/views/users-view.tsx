@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
-import { RoleRecord, UserRecord } from '@/components/app-shell';
+import type { RoleRecord, UserRecord } from '@/components/app-shell';
 
 export function UsersView({
   users,

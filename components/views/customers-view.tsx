@@ -1,6 +1,6 @@
 'use client';
 
-import { CustomerRecord } from '@/components/app-shell';
+import type { CustomerRecord } from '@/components/app-shell';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { PanelTitle, StatusBadge } from './common';

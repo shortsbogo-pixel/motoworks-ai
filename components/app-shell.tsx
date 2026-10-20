@@ -1,6 +1,6 @@
 'use client';
 
-import { ChangeEvent, createContext, useContext, useEffect, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
 import Image from 'next/image';
 import {
   Activity,
@@ -62,25 +62,20 @@ import {
   ORDER_STATUSES,
 } from '@/lib/orders-pagination';
 
-export type DesignTheme = 'cockpit' | 'enterprise' | 'industrial';
+import {
+  DesignThemeContext,
+  useDesignTheme,
+  type DesignTheme,
+  type DesignThemeContextType,
+} from '@/lib/client/theme-context';
 
-interface DesignThemeContextType {
-  theme: DesignTheme;
-  isCockpit: boolean;
-  isEnterprise: boolean;
-  isIndustrial: boolean;
-  setTheme: (theme: DesignTheme) => void;
-}
+export {
+  DesignThemeContext,
+  useDesignTheme,
+  type DesignTheme,
+  type DesignThemeContextType,
+};
 
-const DesignThemeContext = createContext<DesignThemeContextType>({
-  theme: 'industrial',
-  isCockpit: false,
-  isEnterprise: false,
-  isIndustrial: true,
-  setTheme: () => {},
-});
-
-export const useDesignTheme = () => useContext(DesignThemeContext);
 
 type View =
   | 'dashboard'

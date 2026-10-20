@@ -4,7 +4,7 @@ import { ChangeEvent, useRef, useState } from 'react';
 import { CloudUpload, FileDown, FileSpreadsheet } from '@/components/icons';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
-import { DashboardStats } from '@/components/app-shell';
+import type { DashboardStats } from '@/components/app-shell';
 import type { ReviewDocument } from '@/lib/domain';
 import { InfoRow, won } from './common';
 

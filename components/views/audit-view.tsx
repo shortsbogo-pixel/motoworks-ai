@@ -1,6 +1,6 @@
 'use client';
 
-import { AuditLogRecord } from '@/components/app-shell';
+import type { AuditLogRecord } from '@/components/app-shell';
 import type { ReviewDocument } from '@/lib/domain';
 import { EmptyState, PanelTitle, StatusBadge } from './common';
 
