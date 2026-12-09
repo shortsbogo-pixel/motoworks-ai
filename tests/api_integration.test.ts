@@ -331,6 +331,18 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
 
   // Scenario 3: 승인 전 매출 제외 (대기 문서는 Dashboard 매출에 미포함)
   describe('시나리오 3: 승인 전 대기 문서 매출 제외', () => {
+    it('일반 직원은 조직 전체 사용자·권한 목록을 조회할 수 없으며 관리자는 조회 가능하다', async () => {
+      const { GET } = await import('../app/api/users/route');
+      const staffCookie = await createAuthCookie('user:ext_yj_staff', 'yongjeon_staff@example.com');
+      const staff = await GET(new Request('http://localhost/api/users', { headers: { Cookie: staffCookie } }));
+      expect(staff.status).toBe(403);
+      expect(await staff.text()).not.toContain(OWNER_EMAIL);
+      const ownerCookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const owner = await GET(new Request('http://localhost/api/users', { headers: { Cookie: ownerCookie } }));
+      expect(owner.status).toBe(200);
+      expect(await owner.text()).toContain(OWNER_EMAIL);
+    });
+
     it('대기(pending) 상태의 정비 주문은 Dashboard 매출 합계 및 주문 수에 포함되지 않는다', async () => {
       const { GET: getDashboard } = await import('../app/api/dashboard/route');
       const now = Date.now();
@@ -607,6 +619,90 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
       expect(res.status).toBe(503);
       const json = (await res.json()) as JsonErrorResponse;
       expect(json.error).toContain('Gemini API 키가 아직 연결되지 않았습니다');
+    });
+  });
+
+  describe('Track A: 운영 모드 암호화 및 AI 실패 회귀', () => {
+    it('운영 모드에서 암호화 키 누락 시 기본값 없이 사진 등록·검수 모두 503으로 차단한다', async () => {
+      const { POST } = await import('../app/api/extractions/route');
+      const { PATCH } = await import('../app/api/reviews/[id]/route');
+      const originalKey = mockEnv.DATA_ENCRYPTION_KEY;
+      const cookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      try {
+        mockEnv.DATA_ENCRYPTION_KEY = undefined;
+        vi.stubEnv('DATA_ENCRYPTION_KEY', '');
+        // Apply the production condition explicitly (the old fallback triggered outside test mode).
+        vi.stubEnv('NODE_ENV', 'production');
+        const form = new FormData();
+        form.set('shopId', 'yongjeon');
+        const response = await POST(new Request('http://localhost/api/extractions', {
+          method: 'POST', headers: { Cookie: cookie }, body: form,
+        }));
+        expect(response.status).toBe(503);
+        expect((await response.json() as JsonErrorResponse).error).toContain('DATA_ENCRYPTION_KEY');
+        const review = await PATCH(new Request('http://localhost/api/reviews/missing', {
+          method: 'PATCH', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'approved' }),
+        }), { params: Promise.resolve({ id: 'missing' }) });
+        expect(review.status).toBe(503);
+      } finally {
+        mockEnv.DATA_ENCRYPTION_KEY = originalKey;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('AI 서비스 실패 시 원본 검수만 등록하고 공란·신뢰도 0을 저장하며 불완전 승인과 매출 반영을 차단한다', async () => {
+      const { POST } = await import('../app/api/extractions/route');
+      const { PATCH } = await import('../app/api/reviews/[id]/route');
+      const cookie = await createAuthCookie(OWNER_USER_ID, OWNER_EMAIL);
+      const originalFetch = globalThis.fetch;
+      const originalKey = mockEnv.GEMINI_API_KEY;
+      const originalBase = mockEnv.GEMINI_BASE_URL;
+      const before = await d1.prepare('SELECT COUNT(*) AS cnt FROM service_orders').first<{ cnt: number }>();
+      mockEnv.GEMINI_API_KEY = 'synthetic-test-key';
+      mockEnv.GEMINI_BASE_URL = 'https://gemini-fixture.invalid';
+      const aiCalls = vi.fn();
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.startsWith('https://gemini-fixture.invalid/')) {
+          aiCalls();
+          return new Response('synthetic upstream failure', { status: 503 });
+        }
+        return originalFetch(input, init);
+      });
+      try {
+        const form = new FormData();
+        form.set('shopId','yongjeon');
+        form.append('files', new File([new Uint8Array([137,80,78,71,13,10,26,10])],'fixture.png',{ type:'image/png' }));
+        const response = await POST(new Request('http://localhost/api/extractions', { method:'POST', headers:{ Cookie:cookie }, body:form }));
+        expect(response.status).toBe(200);
+        const payload = await response.json() as { manualReviewCount: number; succeeded: number; documents: { id:string }[] };
+        expect(aiCalls).toHaveBeenCalled();
+        expect(payload.manualReviewCount).toBe(1);
+        expect(payload.succeeded).toBe(1);
+        const id = payload.documents[0].id;
+        const rows = await d1.prepare('SELECT raw_value, normalized_value, confidence, validation_status FROM extracted_fields WHERE document_id=?').bind(id).all();
+        expect(rows.results).toHaveLength(9);
+        for (const row of rows.results) {
+          expect(row).toMatchObject({ raw_value:null, normalized_value:null, confidence:0, validation_status:'review' });
+        }
+        const job = await d1.prepare('SELECT status FROM extraction_jobs WHERE document_id=?').bind(id).first<{ status:string }>();
+        expect(job?.status).toBe('fallback_review');
+        const review = await PATCH(new Request('http://localhost/api/reviews/'+id, {
+          method:'PATCH', headers:{ Cookie:cookie, 'Content-Type':'application/json' }, body:JSON.stringify({status:'approved'}),
+        }), { params:Promise.resolve({id}) });
+        expect(review.status).toBe(400);
+        const after = await d1.prepare('SELECT COUNT(*) AS cnt FROM service_orders').first<{ cnt:number }>();
+        expect(after?.cnt).toBe(before?.cnt);
+        const state = await d1.prepare('SELECT status FROM review_tasks WHERE document_id=?').bind(id).first<{ status:string }>();
+        expect(state?.status).toBe('pending');
+        // Clean only this synthetic fixture so later scenarios are independent.
+        await d1.prepare('UPDATE review_tasks SET status=? WHERE document_id=?').bind('rejected', id).run();
+      } finally {
+        mockEnv.GEMINI_API_KEY = originalKey;
+        mockEnv.GEMINI_BASE_URL = originalBase;
+        vi.unstubAllGlobals();
+      }
     });
   });
 

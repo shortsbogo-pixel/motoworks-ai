@@ -12,7 +12,7 @@ export type UserProfile = {
   displayName: string;
   isOwner?: boolean;
   status?: string;
-  roles?: any[];
+  roles?: Array<{ shopId: string | null; permissions: string[] }>;
 };
 
 interface LoginViewProps {
@@ -78,7 +78,15 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
       }
 
       if (data.user) {
-        onLoginSuccess(data.user);
+        // Use the authoritative session profile for role-aware navigation.
+        const profileResponse = await fetch('/api/auth/me', { cache: 'no-store' });
+        if (!profileResponse.ok) {
+          setErrorMsg('로그인 세션 확인에 실패했습니다. 다시 시도해주세요.');
+          return;
+        }
+        const profile = await profileResponse.json() as { user?: UserProfile };
+        if (profile.user) onLoginSuccess(profile.user);
+        else setErrorMsg('로그인 사용자 정보를 확인할 수 없습니다.');
       }
     } catch {
       setErrorMsg('서버와 통신 중 오류가 발생했습니다. 네트워크 상태를 확인하세요.');

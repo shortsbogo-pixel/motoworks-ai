@@ -15,7 +15,7 @@ export const dynamic = 'force-dynamic';
 export async function GET(request: Request) {
   const runtime = env as unknown as MotoworksEnv;
   try {
-    await requirePermission(request, runtime, 'view');
+    await requirePermission(request, runtime, 'manage_users');
 
     // 전체 사용자 목록
     const userRows = await runtime.DB.prepare(

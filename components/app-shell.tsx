@@ -346,7 +346,12 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
     (document) => document.status === 'pending',
   ).length;
 
+  const canManageUsers = Boolean(currentUser?.isOwner || currentUser?.roles?.some(role => role.permissions.includes('manage_users')));
+  const canViewAudit = Boolean(currentUser?.isOwner || currentUser?.roles?.some(role => role.permissions.includes('view_audit')));
+  const canOpenView = (next: View) => next === 'users' ? canManageUsers : next === 'audit' ? canViewAudit : true;
+
   const navigate = (next: View) => {
+    if (!canOpenView(next)) return;
     setView(next);
     setSidebarOpen(false);
     setNotice('');
@@ -560,7 +565,7 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
                   {group.label}
                 </p>
                 <div className="space-y-1">
-                  {group.items.map((item) => {
+                  {group.items.filter(item => canOpenView(item.id)).map((item) => {
                     const Icon = item.icon;
                     const active = view === item.id;
                     return (
@@ -885,14 +890,14 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
               onRefresh={refreshAllData}
             />
           )}
-          {view === 'users' && (
+          {view === 'users' && canManageUsers && (
             <UsersView
               users={usersData.users}
               roles={usersData.roles}
               onRefresh={refreshAllData}
             />
           )}
-          {view === 'audit' && (
+          {view === 'audit' && canViewAudit && (
             <AuditView documents={documents} auditLogs={auditLogs} />
           )}
         </div>

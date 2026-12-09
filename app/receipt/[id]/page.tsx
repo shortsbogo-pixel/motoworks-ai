@@ -15,10 +15,7 @@ export default async function ReceiptPage(props: {
   const runtime = env as unknown as MotoworksEnv;
   const encryptionKey =
     runtime.DATA_ENCRYPTION_KEY ||
-    process.env.DATA_ENCRYPTION_KEY ||
-    (process.env.NODE_ENV === 'test'
-      ? undefined
-      : 'motoworks-dev-local-encryption-key-32chars!');
+    process.env.DATA_ENCRYPTION_KEY;
 
   let orderData = null;
   let itemsData: Array<{ raw_name: string; amount: number; quantity: number }> = [];
@@ -59,8 +56,9 @@ export default async function ReceiptPage(props: {
 
       let customer = '고객님';
       if (order.customer_name) {
-        if (encryptionKey && order.customer_name.startsWith('v1:')) {
+        if (order.customer_name.startsWith('v1:')) {
           try {
+            if (!encryptionKey) throw new Error('Missing encryption key');
             const raw = await decryptValue(order.customer_name, encryptionKey);
             customer = maskName(raw);
           } catch {

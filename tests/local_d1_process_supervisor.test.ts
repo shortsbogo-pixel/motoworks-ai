@@ -35,6 +35,16 @@ import {
 const token = `motoworks-h11-${process.pid}`;
 const SNAPSHOT_MARKERS: [string, string] = ['repository-marker', 'canonical-marker'];
 const childDirectory = fs.mkdtempSync(path.join(os.tmpdir(), `${token}-`));
+// All helper lifecycle cases inject synthetic spawn adapters. Provide a
+// non-executable file fixture for the path-existence guard; never invoke a
+// real PowerShell executable or change the production supervisor's guard.
+const fixtureSystemRoot = path.join(childDirectory, 'fixture-system-root');
+const fixturePowerShell = path.join(fixtureSystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+fs.mkdirSync(path.dirname(fixturePowerShell), { recursive: true });
+fs.writeFileSync(fixturePowerShell, 'test path existence fixture; not executable', { mode: 0o600 });
+function syntheticHelperEnvironment() {
+  return createRestrictedEnvironment({ ...process.env, SystemRoot: fixtureSystemRoot });
+}
 const children = new Set<ChildProcess>();
 let sequence = 0;
 let activeChild: ChildProcess | undefined;
@@ -546,7 +556,7 @@ describe('local D1 async process supervisor security', () => {
       '\u2028', '\u2029', 'x'.repeat(4_097), '\uD800', '\uDC00',
     ])('rejects invalid marker data before spawn without exposing it: %#', async (marker) => {
       const spawnImplementation = vi.fn();
-      const error = await runBoundedPowerShellJson([marker, 'state-marker'], createRestrictedEnvironment(),
+      const error = await runBoundedPowerShellJson([marker, 'state-marker'], syntheticHelperEnvironment(),
         Date.now() + 500, spawnImplementation).catch((failure: unknown) => failure);
       expect(error).toMatchObject({ code: ERROR_CODES.QUERY_RESULT_INVALID,
         message: 'Local D1 process failed' });
@@ -712,7 +722,7 @@ describe('local D1 async process supervisor security', () => {
       const helper = fakeHelper({ close: false });
       const spawnImplementation = vi.fn((_executable: string, _args: readonly string[],
         _options: Parameters<typeof spawn>[2]) => helper.child);
-      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
         Date.now() + 250, spawnImplementation as unknown as typeof spawn);
       helper.stdout.end('[]'); helper.stderr.end();
       helper.child.emit('exit', 0, null); helper.child.emit('close', 0, null);
@@ -755,7 +765,7 @@ describe('local D1 async process supervisor security', () => {
     'waits for helper close after a %s error and returns only a sanitized failure', async (streamName) => {
       const helper = fakeHelper({ closeDelay: 45 });
       let settled = false;
-      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
         Date.now() + 250, (() => helper.child) as typeof spawn).catch((error: unknown) => {
         settled = true;
         return error;
@@ -781,7 +791,7 @@ describe('local D1 async process supervisor security', () => {
   it('single-settles simultaneous helper stream errors after actual close', async () => {
     const helper = fakeHelper({ closeDelay: 35 });
     let settlements = 0;
-    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       Date.now() + 250, (() => helper.child) as typeof spawn).catch((error: unknown) => {
       settlements += 1;
       return error;
@@ -802,7 +812,7 @@ describe('local D1 async process supervisor security', () => {
 
   it('preserves invalid JSON as QUERY_RESULT_INVALID after confirmed helper close', async () => {
     const helper = fakeHelper({ close: false });
-    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       Date.now() + 200, (() => helper.child) as typeof spawn);
     helper.stdout.write('not-json');
     helper.stdout.end();
@@ -817,7 +827,7 @@ describe('local D1 async process supervisor security', () => {
   it('fails safely at the existing helper deadline when close is never observed', async () => {
     const helper = fakeHelper({ close: false });
     const startedAt = Date.now();
-    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       startedAt + 120, (() => helper.child) as typeof spawn);
     helper.stdout.emit('error', new Error('private'));
     await expect(result).rejects.toMatchObject({ code: ERROR_CODES.CHILD_CLEANUP_INCOMPLETE });
@@ -926,7 +936,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   async function helperFailure(nonzero: boolean) {
     const helper = fakeHelper({ close: false });
-    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
     helper.stdout.end(nonzero ? '' : 'not-json');
     helper.stderr.end();
@@ -1039,7 +1049,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
       firstObserved, snapshotStage) => {
       if (call === 2) {
         helper = fakeHelper({ closeDelay: 30 });
-        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
           firstObserved, snapshotStage);
         helper.stdout.emit('error', new Error('private helper first'));
@@ -1111,7 +1121,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
     const test = scenario({ output: 'not-json', snapshot: async (call, root, deadlineAt, diagnostic) => {
       if (call === 4) {
         helper = fakeHelper();
-        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
         queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
         await result;
@@ -1135,7 +1145,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
         snapshot: async (call, root, deadlineAt, diagnostic) => {
           if (call === 4) {
             helper = fakeHelper({ close: false });
-            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic);
             queueMicrotask(() => helper!.stdout.emit('error', new Error('private helper stream')));
             await result;
@@ -1164,7 +1174,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
         snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
           if (call === 2) {
             helper = fakeHelper({ close: false });
-            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
               firstObserved, snapshotStage);
             helper.stdout.emit('error', new Error('private initial helper stream'));
@@ -1194,7 +1204,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
         snapshot: async (call, root, deadlineAt, diagnostic, firstObserved, snapshotStage) => {
           if (call === 3) {
             helper = fakeHelper({ close: false });
-            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+            const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
               deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
               firstObserved, snapshotStage);
             helper.stdout.emit('error', new Error('private final helper stream'));
@@ -1222,7 +1232,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
       firstObserved, snapshotStage) => {
       if (call === 2) {
         helper = fakeHelper();
-        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+        const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
           deadlineAt, (() => helper!.child) as typeof spawn, diagnostic,
           firstObserved, snapshotStage);
         helper.stdout.emit('error', new Error('private closed helper stream'));
@@ -1389,7 +1399,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
     vi.useFakeTimers();
     try {
       const helper = fakeHelper({ close: false });
-      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+      const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
         Date.now() + 120, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
       helper.stdout.emit('error', new Error('private stream'));
       await vi.advanceTimersByTimeAsync(121);
@@ -1408,7 +1418,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   it('keeps the first same-priority helper failure when another helper error follows', async () => {
     const helper = fakeHelper();
-    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const result = runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       Date.now() + 500, (() => helper.child) as typeof spawn).catch((error: unknown) => error);
     helper.stdout.emit('error', new Error('private first helper stream'));
     helper.child.emit('error', new Error('private later helper process'));
@@ -1448,7 +1458,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
   });
 
   it('diagnoses helper spawn failure without exposing the thrown error', async () => {
-    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       Date.now() + 500, (() => { throw new Error('private spawn'); }) as typeof spawn)
       .catch((failure: unknown) => failure);
     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_HELPER_SPAWN_FAILED' });
@@ -1465,7 +1475,7 @@ describe('H2.2 sanitized lifecycle diagnostics (synthetic adapters only)', () =>
 
   it('diagnoses invalid helper deadline before spawn', async () => {
     const spawnImplementation = vi.fn();
-    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, createRestrictedEnvironment(),
+    const error = await runBoundedPowerShellJson(SNAPSHOT_MARKERS, syntheticHelperEnvironment(),
       NaN, spawnImplementation).catch((failure: unknown) => failure);
     expect(getLifecycleDiagnostic(error)).toMatchObject({ reason: 'SNAPSHOT_DEADLINE_INVALID' });
     expect(spawnImplementation).not.toHaveBeenCalled();

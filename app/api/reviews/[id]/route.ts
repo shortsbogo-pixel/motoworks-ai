@@ -26,10 +26,7 @@ export async function PATCH(
   try {
     const encryptionKey =
       runtime.DATA_ENCRYPTION_KEY ||
-      process.env.DATA_ENCRYPTION_KEY ||
-      (process.env.NODE_ENV === 'test'
-        ? undefined
-        : 'motoworks-dev-local-encryption-key-32chars!');
+      process.env.DATA_ENCRYPTION_KEY;
 
     if (!encryptionKey) {
       return Response.json(

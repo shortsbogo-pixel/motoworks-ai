@@ -38,10 +38,7 @@ export async function POST(request: Request) {
   try {
     const encryptionKey =
       runtime.DATA_ENCRYPTION_KEY ||
-      process.env.DATA_ENCRYPTION_KEY ||
-      (process.env.NODE_ENV === 'test'
-        ? undefined
-        : 'motoworks-dev-local-encryption-key-32chars!');
+      process.env.DATA_ENCRYPTION_KEY;
 
     if (!encryptionKey) {
       return Response.json(
@@ -139,7 +136,7 @@ export async function POST(request: Request) {
           assignedShopName: shopName,
         });
       } catch (aiError) {
-        aiFailureDetail = aiError instanceof Error ? aiError.message : 'AI 호출 실패';
+        aiFailureDetail = (aiError instanceof Error ? aiError.message : '') || 'AI 호출 실패';
         extraction = createManualReviewExtraction(documentId);
       }
 
