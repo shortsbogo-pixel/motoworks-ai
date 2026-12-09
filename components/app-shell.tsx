@@ -187,6 +187,7 @@ type ProcessingSummary = {
   model: string;
   total: number;
   succeeded: number;
+  manualReviewCount?: number;
   failed: number;
 };
 
@@ -311,6 +312,9 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [view, setView] = useState<View>('dashboard');
+  const refreshSequence = useRef(0);
+  const [dataLoadErrors, setDataLoadErrors] = useState<string[]>([]);
+  const [dataLoading, setDataLoading] = useState(false);
   const [documents, setDocuments] = useState<ReviewDocument[]>([]);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   // refreshAllData 호출마다 증가 → 정비내역 뷰가 첫 페이지부터 다시 불러온다
@@ -341,9 +345,6 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
   const pending = documents.filter(
     (document) => document.status === 'pending',
   ).length;
-  const approvedToday = documents.filter(
-    (document) => document.status === 'approved',
-  );
 
   const navigate = (next: View) => {
     setView(next);
@@ -352,62 +353,60 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
   };
 
   const refreshAllData = async () => {
-    try {
-      // 1. 검수 문서 전체 조회 (pending + approved)
-      const extRes = await fetch('/api/extractions?status=all', { cache: 'no-store' });
-      if (extRes.ok) {
-        const payload = (await extRes.json()) as { documents?: ReviewDocument[] };
-        if (payload?.documents) {
-          setDocuments(payload.documents);
-          setSelectedId((cur) => cur || payload.documents?.[0]?.id || '');
+    const sequence = ++refreshSequence.current;
+    const failures: string[] = [];
+    setDataLoading(true);
+    setDataLoadErrors([]);
+    const load = async <T,>(
+      path: string, label: string, apply: (payload: T) => void,
+      clear: () => void, optionalPermission = false,
+    ) => {
+      try {
+        const response = await fetch(path, { cache: 'no-store' });
+        if (sequence !== refreshSequence.current) return;
+        if (response.status === 403 && optionalPermission) {
+          clear();
+          return;
         }
+        if (!response.ok) throw new Error('조회 실패');
+        const payload = await response.json() as T;
+        if (sequence === refreshSequence.current) apply(payload);
+      } catch {
+        if (sequence !== refreshSequence.current) return;
+        failures.push(label);
+        clear();
       }
-
-      // 2. 최근 정비내역 첫 페이지 (대시보드·분석 공용). 정비내역 뷰는 자체 페이지네이션으로 조회한다.
-      const ordRes = await fetch(`/api/orders?limit=${ORDER_LIST_MAX_LIMIT}`, { cache: 'no-store' });
-      if (ordRes.ok) {
-        const payload = (await ordRes.json()) as { items?: OrderRecord[] };
-        if (payload?.items) setOrders(payload.items);
-      }
-      setOrdersReloadToken((token) => token + 1);
-
-      // 3. 대시보드 통계
-      const dashRes = await fetch('/api/dashboard', { cache: 'no-store' });
-      if (dashRes.ok) {
-        const payload = (await dashRes.json()) as DashboardStats;
-        setDashboardStats(payload);
-      }
-
-      // 4. 고객/차량
-      const custRes = await fetch('/api/customers', { cache: 'no-store' });
-      if (custRes.ok) {
-        const payload = (await custRes.json()) as { customers?: CustomerRecord[] };
-        if (payload?.customers) setCustomers(payload.customers);
-      }
-
-      // 5. 렌트/리스 정산
-      const rentRes = await fetch('/api/rentals', { cache: 'no-store' });
-      if (rentRes.ok) {
-        const payload = (await rentRes.json()) as { rentals?: RentalRecord[] };
-        if (payload?.rentals) setRentals(payload.rentals);
-      }
-
-      // 6. 사용자/권한
-      const userRes = await fetch('/api/users', { cache: 'no-store' });
-      if (userRes.ok) {
-        const payload = (await userRes.json()) as { users: UserRecord[]; roles: RoleRecord[] };
-        setUsersData(payload);
-      }
-
-      // 7. 감사 이력
-      const auditRes = await fetch('/api/audit', { cache: 'no-store' });
-      if (auditRes.ok) {
-        const payload = (await auditRes.json()) as { logs?: AuditLogRecord[] };
-        if (payload?.logs) setAuditLogs(payload.logs);
-      }
-    } catch {
-      // ignore background fetch errors
-    }
+    };
+    await Promise.all([
+      load<{ documents: ReviewDocument[] }>('/api/extractions?status=all', '검수 문서',
+        (p) => {
+          if (!Array.isArray(p.documents)) throw new Error('잘못된 응답');
+          setDocuments(p.documents);
+          setSelectedId((cur) => p.documents.some(d => d.id === cur) ? cur : p.documents[0]?.id || '');
+        }, () => { setDocuments([]); setSelectedId(''); }),
+      load<{ items: OrderRecord[] }>(`/api/orders?limit=${ORDER_LIST_MAX_LIMIT}&status=approved`, '최근 정비내역',
+        (p) => { if (!Array.isArray(p.items)) throw new Error('잘못된 응답'); setOrders(p.items); },
+        () => setOrders([])),
+      load<DashboardStats>('/api/dashboard', '대시보드 통계',
+        (p) => { if (!p || typeof p.totalOrders !== 'number' || !p.paymentBreakdown || !Array.isArray(p.shops)) throw new Error('잘못된 응답'); setDashboardStats(p); },
+        () => setDashboardStats(null)),
+      load<{ customers: CustomerRecord[] }>('/api/customers', '고객 목록',
+        (p) => { if (!Array.isArray(p.customers)) throw new Error('잘못된 응답'); setCustomers(p.customers); },
+        () => setCustomers([])),
+      load<{ rentals: RentalRecord[] }>('/api/rentals', '렌트·리스 정산',
+        (p) => { if (!Array.isArray(p.rentals)) throw new Error('잘못된 응답'); setRentals(p.rentals); },
+        () => setRentals([])),
+      load<{ users: UserRecord[]; roles: RoleRecord[] }>('/api/users', '사용자·권한',
+        (p) => { if (!Array.isArray(p.users) || !Array.isArray(p.roles)) throw new Error('잘못된 응답'); setUsersData(p); },
+        () => setUsersData({ users: [], roles: [] }), true),
+      load<{ logs: AuditLogRecord[] }>('/api/audit', '감사 이력',
+        (p) => { if (!Array.isArray(p.logs)) throw new Error('잘못된 응답'); setAuditLogs(p.logs); },
+        () => setAuditLogs([]), true),
+    ]);
+    if (sequence !== refreshSequence.current) return;
+    setOrdersReloadToken((token) => token + 1);
+    setDataLoading(false);
+    setDataLoadErrors(failures);
   };
 
   useEffect(() => {
@@ -437,12 +436,34 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
   }, []);
 
   const handleLogout = async () => {
+    ++refreshSequence.current;
+    setAuthChecking(true);
+    setDocuments([]);
+    setOrders([]);
+    setCustomers([]);
+    setRentals([]);
+    setAuditLogs([]);
+    setDashboardStats(null);
+    setUsersData({ users: [], roles: [] });
+    setDataLoadErrors([]);
+    setDataLoading(false);
+    setSelectedId('');
+    setProcessingSummary(null);
+    setNotice('');
+    setPrefillPlate('');
+    setManualOrderInitialPlate('');
+    setIsPlateModalOpen(false);
+    setIsManualOrderModalOpen(false);
+    setSidebarOpen(false);
+    setView('dashboard');
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
     } catch {
-      // ignore
+      // 로컬 상태는 로그인 화면으로 되돌린다.
     }
+    ++refreshSequence.current;
     setCurrentUser(null);
+    setAuthChecking(false);
   };
 
   if (authChecking) {
@@ -788,6 +809,13 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
               </button>
             </div>
           )}
+          {dataLoading && <p role="status" className="mx-4 mt-4 text-sm text-slate-500">운영 데이터 조회 중…</p>}
+          {dataLoadErrors.length > 0 && (
+            <div role="alert" className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/50 bg-rose-500/10 p-3 text-sm">
+              <span>조회 실패: {dataLoadErrors.join(', ')}. 해당 데이터는 확인되지 않았습니다.</span>
+              <Button variant="outline" onClick={() => void refreshAllData()}>다시 조회</Button>
+            </div>
+          )}
         <div className="p-3 sm:p-7 lg:p-10">
           {view === 'dashboard' && (
             <Dashboard
@@ -829,7 +857,6 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
           )}
           {view === 'orders' && (
             <Orders
-              approved={approvedToday}
               stats={dashboardStats}
               reloadToken={ordersReloadToken}
             />
@@ -841,8 +868,8 @@ export function AppShell({ userName: initialUserName }: { userName?: string }) {
               isIndustrial={isIndustrial}
             />
           )}
-          {view === 'customers' && <CustomersView customers={customers} />}
-          {view === 'rentals' && <RentalsView rentals={rentals} />}
+          {view === 'customers' && <CustomersView customers={customers} unavailable={dataLoading || dataLoadErrors.includes('고객 목록')} />}
+          {view === 'rentals' && <RentalsView rentals={rentals} unavailable={dataLoading || dataLoadErrors.includes('렌트·리스 정산')} />}
           {view === 'analytics' && (
             <Analytics
               orders={orders}
@@ -1007,16 +1034,14 @@ function Dashboard({
 }) {
   const { isIndustrial, isEnterprise } = useDesignTheme();
 
-  const displayRows = orders.length > 0
-    ? orders.slice(0, 5).map((o) => ({
+  const displayRows = orders.filter((o) => o.status === 'approved').slice(0, 5).map((o) => ({
         id: o.id,
         customer: o.customerName,
         vehicle: `${o.vehicleModel || '차종 미지정'} · ${o.plate || '번호 미지정'}`,
         shop: o.shopName,
         amount: o.totalAmount,
         status: o.status,
-      }))
-    : [];
+      }));
 
   return (
     <div className="space-y-6">
@@ -1276,7 +1301,7 @@ function Dashboard({
           <div>
             <p className="eyebrow">최근 기록</p>
             <h2 className="section-title">
-              승인된 정비 ({stats?.totalOrders ?? 0}건)
+              승인된 정비 ({stats ? `${stats.totalOrders}건` : '미조회'})
             </h2>
           </div>
           <Button
@@ -1441,12 +1466,8 @@ function Upload({
       if (next[0]) setSelectedId(next[0].id);
       setProcessingSummary(payload);
       setFiles([]);
-      setNotice(
-        payload.failed
-          ? `${payload.succeeded}장은 검수함에 등록했고 ${payload.failed}장은 판독에 실패했습니다.`
-          : `${payload.succeeded}장을 Gemini 3.8 Flash로 판독해 검수함에 등록했습니다.`,
-      );
       navigate('processing');
+      setNotice(`검수함 등록 ${payload.succeeded}장 · AI 실패로 직접 입력 필요 ${payload.manualReviewCount ?? 0}장 · 등록 실패 ${payload.failed}장`);
       onUploaded?.();
     } catch (error) {
       setNotice(
@@ -1652,7 +1673,7 @@ function Upload({
           <div className="flex items-center gap-2 text-[#8fe0cf]">
             <Database size={17} />
             <span className="text-xs font-bold uppercase tracking-widest">
-              Gemini 3.8 Flash
+              Gemini AI 문서 판독
             </span>
           </div>
           <p className="mt-3 text-sm leading-6 text-[#c7ded9]">
@@ -1690,7 +1711,7 @@ function Processing({
                 {summary?.batchId ?? '최근 처리 배치 없음'}
               </p>
               <h2 className="section-title">
-                {summary ? `${summary.succeeded}장 처리 완료` : '사진을 먼저 등록하세요'}
+                {summary ? `${summary.succeeded}장 검수함 등록` : '사진을 먼저 등록하세요'}
               </h2>
             </div>
             <StatusBadge label="검수 대기" tone="amber" />
@@ -1716,7 +1737,7 @@ function Processing({
         <h2 className="section-title">자동등록 0건</h2>
         <div className="my-5 rounded-xl bg-[#fff8e9] p-4 text-sm leading-6 text-[#79561e]">
           {summary
-            ? `${summary.model} 판독을 완료했습니다. 실패한 ${summary.failed}장은 매출이나 검수 데이터에 반영하지 않았습니다.`
+            ? `검수함 등록 ${summary.succeeded}장 중 ${summary.manualReviewCount ?? 0}장은 AI 판독 실패로 직접 입력이 필요합니다. 등록 실패 ${summary.failed}장은 매출에 반영하지 않았습니다.`
             : '사진 업로드 후 실제 처리 결과와 실패 건수를 확인할 수 있습니다.'}
         </div>
         <InfoRow label="이번 배치" value={`${summary?.total ?? 0}건`} />
@@ -2405,15 +2426,14 @@ async function fetchOrderPage(
     error?: string;
   };
   if (!res.ok) throw new Error(payload.error || '정비내역을 불러오지 못했습니다.');
-  return { items: payload.items ?? [], nextCursor: payload.nextCursor ?? null };
+  if (!Array.isArray(payload.items)) throw new Error('정비내역 응답 형식 오류');
+  return { items: payload.items, nextCursor: payload.nextCursor ?? null };
 }
 
 function Orders({
-  approved,
   stats,
   reloadToken,
 }: {
-  approved: ReviewDocument[];
   stats: DashboardStats | null;
   reloadToken: number;
 }) {
@@ -2468,31 +2488,21 @@ function Orders({
     applyFilters({ ...filters, [key]: value });
   const hasActiveFilter = Object.values(filters).some(Boolean);
 
-  // 필터 결과가 0건이어도 DB 조회 결과로 표시한다. 필터 없이 0건일 때만 기존처럼 검수 문서를 참조로 보여준다.
-  const isDbLive = orders.length > 0 || hasActiveFilter;
-  const rows = isDbLive
-    ? orders.map((o) => ({
-        id: o.id,
-        customer: o.customerName,
-        vehicle: `${o.vehicleModel || '차종 미지정'} · ${o.plate || '번호 미지정'}`,
-        shop: o.shopName,
-        amount: o.totalAmount,
-        status: o.status || 'approved',
-        rawStatus: o.status,
-      }))
-    : approved.map((d) => ({
-        id: d.id,
-        customer: d.customerName,
-        vehicle: d.vehicleLabel,
-        shop: d.shopName,
-        amount: d.amount,
-        status: 'approved',
-        rawStatus: 'approved',
-      }));
+  // 0건과 조회 실패를 예시 데이터로 대체하지 않는다.
+  const isDbLive = !loading && !loadError;
+  const rows = orders.map((o) => ({
+    id: o.id,
+    customer: o.customerName,
+    vehicle: `${o.vehicleModel || '차종 미지정'} · ${o.plate || '번호 미지정'}`,
+    shop: o.shopName,
+    amount: o.totalAmount,
+    status: o.status,
+    rawStatus: o.status,
+  }));
 
   // 결제수단 합계는 목록 페이지·필터와 무관하게 /api/dashboard 전체 집계를 사용한다
   const paymentBreakdown = stats?.paymentBreakdown ?? null;
-  const isPaymentLive = (stats?.totalOrders ?? 0) > 0 && paymentBreakdown !== null;
+  const isPaymentLive = paymentBreakdown !== null;
   const extraPaymentParts = paymentBreakdown
     ? [
         { label: '업체 청구', amount: paymentBreakdown.rentalBilling },
@@ -2516,10 +2526,10 @@ function Orders({
         isEnterprise || isIndustrial ? 'border-slate-200' : 'border-slate-800'
       }`}>
         <div>
-          <p className="eyebrow">{isDbLive ? '실제 영구 저장 데이터' : '기준 예시 데이터'}</p>
+          <p className="eyebrow">{isDbLive ? '실제 영구 저장 데이터' : '조회 상태'}</p>
           <h2 className="section-title">
             정비내역 {rows.length}건{' '}
-            {isDbLive ? (nextCursor ? '표시 중 (더 있음)' : '(DB 동기화 완료)') : '(검증 대기)'}
+            {isDbLive ? (nextCursor ? '표시 중 (더 있음)' : '(DB 동기화 완료)') : (loading ? '(조회 중)' : '(조회 실패)')}
           </h2>
         </div>
         <Badge variant={isDbLive ? 'default' : 'outline'} className={
@@ -2533,7 +2543,7 @@ function Orders({
               ? 'border-slate-200 text-slate-600'
               : 'border-slate-700 text-slate-400'
         }>
-          {isDbLive ? '영구 데이터베이스 반영됨' : '참조 기준값'}
+          {isDbLive ? '영구 데이터베이스 반영됨' : (loading ? '조회 중' : '재조회 필요')}
         </Badge>
       </div>
       <div className={`grid gap-3 border-b px-5 py-4 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1fr_auto] lg:items-end ${
@@ -2670,7 +2680,7 @@ function Orders({
           <p className={`text-sm font-semibold ${
             isEnterprise || isIndustrial ? 'text-slate-800' : 'text-slate-300'
           }`}>
-            {isPaymentLive ? '실제 집계된 결제 수단별 금액 (승인 완료 건)' : '분할 결제 예시'}
+            {isPaymentLive ? '실제 집계된 결제 수단별 금액 (승인 완료 건)' : '결제 집계 미조회'}
           </p>
           {isPaymentLive && (
             <span className={`text-xs font-semibold ${
@@ -2681,9 +2691,9 @@ function Orders({
           )}
         </div>
         <div className="mt-3 grid gap-3 sm:grid-cols-3">
-          <PaymentPart method="카드" amount={isPaymentLive && paymentBreakdown ? paymentBreakdown.card : 30000} />
-          <PaymentPart method="현금" amount={isPaymentLive && paymentBreakdown ? paymentBreakdown.cash : 10000} />
-          <PaymentPart method="이체" amount={isPaymentLive && paymentBreakdown ? paymentBreakdown.transfer : 5000} />
+          <PaymentPart method="카드" amount={paymentBreakdown?.card ?? null} />
+          <PaymentPart method="현금" amount={paymentBreakdown?.cash ?? null} />
+          <PaymentPart method="이체" amount={paymentBreakdown?.transfer ?? null} />
         </div>
         {isPaymentLive && extraPaymentParts.length > 0 && (
           <p className={`mt-3 text-xs font-semibold font-mono tabular-nums ${
@@ -2715,7 +2725,7 @@ function OrderTable({
       <div className={`p-8 text-center text-sm ${
         isEnterprise || isIndustrial ? 'text-slate-400' : 'text-slate-500'
       }`}>
-        승인된 정비 내역이 없습니다.
+        표시할 정비 내역이 없습니다.
       </div>
     );
   }
@@ -2835,13 +2845,13 @@ function Analytics({
   const currentRevenue = stats?.totalRevenue ?? 0;
   const currentOrders = stats?.totalOrders ?? orders.length;
   const rentalDue = stats?.rentalOutstanding ?? 0;
-  const liveShops = stats?.shops && stats.shops.length > 0
+  const liveShops = stats
     ? stats.shops.map((s) => ({
         name: s.name,
         orders: s.orderCount,
         revenue: s.revenue,
       }))
-    : baselineReference.shops;
+    : [];
   const max = Math.max(...liveShops.map((shop) => shop.revenue), 1);
   const totalShopRev = liveShops.reduce((sum, s) => sum + s.revenue, 0) || 1;
 
@@ -2873,8 +2883,8 @@ function Analytics({
         />
         <Metric
           label="검증 상태"
-          value={orders.length > 0 ? "DB 연동" : "대기"}
-          note={orders.length > 0 ? "실시간 영구 DB 동기화 중" : "원본 파일 미수신"}
+          value={stats ? "DB 연동" : "미조회"}
+          note={stats ? "실제 DB 통계 조회 완료" : "통계 확인 필요"}
           icon={AlertTriangle}
           tone="purple"
         />
@@ -2882,11 +2892,7 @@ function Analytics({
       <section className="panel p-5 sm:p-7">
         <p className="eyebrow">지점별 현황</p>
         <h2 className="section-title mb-7">
-          {stats?.shops && stats.shops.length > 0
-            ? '실시간 DB 지점별 매출 현황'
-            : baselineReference.revenue > 0
-              ? '사용자 제공 기준값'
-              : '지점별 매출 현황 (등록 대기 0건)'}
+          {stats ? '실시간 DB 지점별 매출 현황' : '지점별 매출 현황 (미조회)'}
         </h2>
         <div className="space-y-7">
           {liveShops.map((shop) => (
@@ -2978,7 +2984,7 @@ function PanelTitle({ eyebrow, title }: { eyebrow: string; title: string }) {
     </div>
   );
 }
-function PaymentPart({ method, amount }: { method: string; amount: number }) {
+function PaymentPart({ method, amount }: { method: string; amount: number | null }) {
   const { isEnterprise, isIndustrial } = useDesignTheme();
   return (
     <div className={`flex items-center justify-between rounded-xl border p-3 ${
@@ -2995,7 +3001,7 @@ function PaymentPart({ method, amount }: { method: string; amount: number }) {
           : isIndustrial
             ? 'text-amber-600'
             : 'text-emerald-400'
-      }`}>{won.format(amount)}</strong>
+      }`}>{amount === null ? "미조회" : won.format(amount)}</strong>
     </div>
   );
 }

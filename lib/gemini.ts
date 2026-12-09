@@ -77,6 +77,22 @@ export type GeminiExtraction = {
   fields: GeminiField[];
 };
 
+/** AI 호출 실패 시 실제로 판독되지 않은 값은 절대 추정해서 채우지 않는다. */
+export function createManualReviewExtraction(documentId: string): GeminiExtraction {
+  return {
+    document_id: documentId,
+    fields: Object.keys(FIELD_LABELS).map((key) => ({
+      key,
+      raw_value: null,
+      normalized_value: null,
+      confidence: 0,
+      bounding_box: { x: 0, y: 0, width: 0, height: 0 },
+      validation_status: 'review',
+      validation_message: 'AI 판독 실패 — 원본을 보고 직접 입력·검수해주세요.',
+    })),
+  };
+}
+
 export async function extractMaintenanceDocument(input: {
   apiKey: string;
   model?: string;

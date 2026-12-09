@@ -27,7 +27,10 @@ import {
 import {
   encodeOrderListCursor,
   parseOrderListQuery,
+  isValidOrderListDate,
 } from '@/lib/orders-pagination';
+
+import { koreanBusinessDate } from '@/lib/business-date';
 
 export const dynamic = 'force-dynamic';
 
@@ -481,9 +484,21 @@ export async function POST(request: Request) {
       }
     }
 
-    const serviceDate =
-      body.serviceDate?.trim() || new Date().toISOString().slice(0, 10);
-    const serviceType = body.serviceType || 'personal';
+    if (body.serviceDate !== undefined && typeof body.serviceDate !== 'string') {
+      throw new HttpError(400, 'serviceDate는 YYYY-MM-DD 형식이어야 합니다.');
+    }
+    const serviceDate = body.serviceDate?.trim() || koreanBusinessDate();
+    if (!isValidOrderListDate(serviceDate)) {
+      throw new HttpError(400, 'serviceDate는 실제 존재하는 YYYY-MM-DD 날짜여야 합니다.');
+    }
+    const serviceType = body.serviceType === undefined ? 'personal' : body.serviceType;
+    if (!['personal', 'rental', 'lease'].includes(serviceType)) {
+      throw new HttpError(400, 'serviceType이 유효하지 않습니다.');
+    }
+    const paymentMethod = body.paymentMethod === undefined ? 'card' : body.paymentMethod;
+    if (!['card', 'cash', 'transfer'].includes(paymentMethod)) {
+      throw new HttpError(400, 'paymentMethod는 card, cash, transfer 중 하나여야 합니다.');
+    }
 
     // 작업 항목 검증
     const rawItems = Array.isArray(body.items) ? body.items : [];
@@ -614,7 +629,6 @@ export async function POST(request: Request) {
       }
     }
 
-    const paymentMethod = body.paymentMethod || 'card';
     const paymentAmount = requireMoney(
       body.paymentAmount === undefined ? totalAmount : body.paymentAmount,
       'paymentAmount',

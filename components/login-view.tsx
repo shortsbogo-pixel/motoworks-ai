@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Bike, ShieldCheck, AlertTriangle } from '@/components/icons';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -20,14 +20,31 @@ interface LoginViewProps {
 }
 
 export function LoginView({ onLoginSuccess }: LoginViewProps) {
-  const [email, setEmail] = useState('shortsbogo@gmail.com');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [retryAfter, setRetryAfter] = useState<number | null>(null);
+  const [retryUntil, setRetryUntil] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (retryUntil === null) return;
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((retryUntil - Date.now()) / 1000));
+      setRetryAfter(remaining || null);
+      if (remaining === 0) {
+        setRetryUntil(null);
+        setErrorMsg('');
+      }
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryUntil]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || (retryUntil !== null && Date.now() < retryUntil)) return;
     if (!email.trim() || !password) {
       setErrorMsg('이메일과 비밀번호를 모두 입력해주세요.');
       return;
@@ -36,6 +53,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
     setLoading(true);
     setErrorMsg('');
     setRetryAfter(null);
+    setRetryUntil(null);
 
     try {
       const res = await fetch('/api/auth/login', {
@@ -48,8 +66,10 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
 
       if (!res.ok) {
         if (res.status === 429) {
-          const seconds = parseInt(res.headers.get('Retry-After') || '900', 10);
+          const parsed = Number(res.headers.get('Retry-After') || '900');
+          const seconds = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 900;
           setRetryAfter(seconds);
+          setRetryUntil(Date.now() + seconds * 1000);
           setErrorMsg(data.error || '연속된 로그인 실패로 계정이 일시 잠금되었습니다. 잠시 후 다시 시도하세요.');
         } else {
           setErrorMsg(data.error || '이메일 또는 비밀번호가 올바르지 않습니다.');
@@ -112,7 +132,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="shortsbogo@gmail.com"
+              placeholder="name@example.com"
               className="mt-1.5 h-11 border-slate-700 bg-slate-900/80 text-white placeholder-slate-500 focus:border-amber-500 focus:ring-amber-500/20"
               disabled={loading || Boolean(retryAfter)}
             />
@@ -151,7 +171,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
 
         {/* 하단 안내 */}
         <div className="border-t border-slate-800/80 pt-4 text-center text-xs text-slate-500">
-          비밀번호 재설정은 관리자 CLI (<code className="font-mono text-slate-400">set-admin-password.mjs</code>)를 통해 터미널에서 수행할 수 있습니다.
+          비밀번호 재설정이 필요한 경우 관리자에게 문의하세요.
         </div>
       </div>
     </div>

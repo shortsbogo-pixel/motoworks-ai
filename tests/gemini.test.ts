@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   extractMaintenanceDocument,
+  createManualReviewExtraction,
   extractionToReviewDocument,
   normalizeExtraction,
 } from '../lib/gemini';
@@ -30,6 +31,18 @@ const sample = {
 };
 
 describe('Gemini 정비내역서 판독 계약', () => {
+  it('AI 실패 시 가짜 OCR 값이나 신뢰도를 생성하지 않는다', () => {
+    const result = createManualReviewExtraction('doc:manual');
+    expect(result.document_id).toBe('doc:manual');
+    expect(result.fields).toHaveLength(9);
+    for (const field of result.fields) {
+      expect(field.raw_value).toBeNull();
+      expect(field.normalized_value).toBeNull();
+      expect(field.confidence).toBe(0);
+      expect(field.validation_status).toBe('review');
+    }
+  });
+
   it('서버가 지정한 문서 ID를 유지하고 좌표와 신뢰도를 정규화한다', () => {
     const result = normalizeExtraction(sample, 'doc:1');
     expect(result.document_id).toBe('doc:1');

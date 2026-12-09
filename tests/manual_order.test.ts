@@ -90,6 +90,32 @@ afterAll(async () => {
 });
 
 describe('수기 현장 접수 (Manual Order Intake) 핵심 4대 안전장치 검증', () => {
+  it.each([
+    { serviceDate: '2026-02-30' },
+    { serviceDate: 20261209 },
+    { serviceDate: null },
+    { serviceType: 'unsupported' },
+    { serviceType: null },
+    { paymentMethod: 'unsupported' },
+    { paymentMethod: null },
+  ])('비정상 접수 값 %j는 저장하지 않고 400으로 반환한다', async (invalid) => {
+    const { POST } = await import('../app/api/orders/route');
+    const cookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+    const key = `invalid-${crypto.randomUUID()}`;
+    const response = await POST(new Request('http://localhost:5173/api/orders', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        idempotencyKey: key, shopId: 'yongjeon', plateText: '대전 동구 가 1234',
+        customerName: '검증 고객', items: [{ name: '점검', quantity: 1, unitPrice: 10000, amount: 10000 }],
+        paymentAmount: 10000, ...invalid,
+      }),
+    }));
+    expect(response.status).toBe(400);
+    const count = await d1.prepare('SELECT COUNT(*) AS cnt FROM service_orders WHERE idempotency_key = ?1')
+      .bind(key).first<{ cnt: number }>();
+    expect(count?.cnt).toBe(0);
+  });
+
   // 1. 멱등성 및 동시성 방어 (Promise.all 더블탭 방어)
   describe('① 멱등성 (Idempotency) 및 동시성 충돌 방어', () => {
     it('동일한 idempotencyKey로 Promise.all 동시 요청 시 1건만 생성되고 두 요청 모두 동일한 200 OK와 orderId를 반환한다', async () => {

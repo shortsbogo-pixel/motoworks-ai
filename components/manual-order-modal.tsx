@@ -18,6 +18,7 @@ import {
   WalletCards,
 } from '@/components/icons';
 import { Button } from '@/components/ui/button';
+import { koreanBusinessDate } from '@/lib/business-date';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { useDesignTheme } from '@/components/app-shell';
@@ -151,7 +152,7 @@ export function ManualOrderModal({
   // Step 2 전표 입력 상태
   const [shopId, setShopId] = useState(initialShopId);
   const [serviceDate, setServiceDate] = useState(
-    () => new Date().toISOString().slice(0, 10),
+    () => koreanBusinessDate(),
   );
   const [serviceType, setServiceType] = useState<'personal' | 'rental' | 'lease'>('personal');
   const [items, setItems] = useState<ManualOrderItem[]>([

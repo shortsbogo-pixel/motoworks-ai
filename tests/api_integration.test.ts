@@ -429,6 +429,20 @@ describe('API 통합 시나리오 검증 (tests/api_integration.test.ts)', () =>
 
       // 2. 승인 요청 실행 (관리자)
       const adminCookie = await createAuthCookie('user:owner:shortsbogo@gmail.com', 'shortsbogo@gmail.com');
+      // 잘못된 날짜를 승인하려 해도 DB의 상태는 pending 그대로여야 한다.
+      const invalidDateRes = await patchReview(new Request(`http://localhost:5173/api/reviews/${docId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          status: 'approved',
+          fields: [{ id: 'fld_5', key: 'service_date', correctedValue: '2026-02-30' }],
+        }),
+      }), { params: Promise.resolve({ id: docId }) });
+      expect(invalidDateRes.status).toBe(400);
+      const beforeApproval = await d1.prepare('SELECT status FROM review_tasks WHERE document_id = ?')
+        .bind(docId).first<{ status: string }>();
+      expect(beforeApproval?.status).toBe('pending');
+
       const approveReq = new Request(`http://localhost:5173/api/reviews/${docId}`, {
         method: 'PATCH',
         headers: {

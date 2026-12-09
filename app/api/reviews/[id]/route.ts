@@ -13,6 +13,8 @@ import {
   type MotoworksEnv,
 } from '@/lib/server/motoworks';
 import { normalizePhone, parseApprovedAmount } from '@/lib/domain';
+import { koreanBusinessDate } from '@/lib/business-date';
+import { isValidOrderListDate } from '@/lib/orders-pagination';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,14 +39,14 @@ export async function PATCH(
     }
     const { id } = await context.params;
     const document = await runtime.DB.prepare(
-      `SELECT d.shop_id, rt.id AS review_id, rt.status
+      `SELECT d.shop_id, rt.id AS review_id, rt.status, rt.reason_codes_json
          FROM documents d
          JOIN review_tasks rt ON rt.document_id = d.id
         WHERE d.id = ?1
         LIMIT 1`,
     )
       .bind(id)
-      .first<{ shop_id: string; review_id: string; status: string }>();
+      .first<{ shop_id: string; review_id: string; status: string; reason_codes_json: string | null }>();
 
     if (!document) {
       return Response.json({ error: '검수 문서를 찾지 못했습니다.' }, { status: 404 });
@@ -198,10 +200,20 @@ export async function PATCH(
         }
       }
 
+      // AI 판독 실패로 생성된 수동 검수 건은 미입력 필드를 금액 0원·카드 등으로 확정하지 않는다.
+      if (document.reason_codes_json?.includes('"ai_fallback"')) {
+        if (!finalValues.service_date?.trim() || !finalValues.service_item?.trim()
+          || !/^[0-9,\s₩원]+$/.test(finalValues.amount?.trim() || '')
+          || !/\d/.test(finalValues.amount || '')
+          || !finalValues.payment_method?.trim()) {
+          return Response.json({ error: 'AI 판독 실패 건은 정비일, 작업 항목, 금액, 결제수단을 원본과 대조해 직접 입력해야 합니다.' }, { status: 400 });
+        }
+      }
+
       // 날짜
-      let serviceDate = finalValues.service_date?.trim();
-      if (!serviceDate || !/^\d{4}-\d{2}-\d{2}$/.test(serviceDate)) {
-        serviceDate = new Date(now).toISOString().slice(0, 10);
+      const serviceDate = finalValues.service_date?.trim() || koreanBusinessDate(now);
+      if (!isValidOrderListDate(serviceDate)) {
+        return Response.json({ error: '정비일을 실제 존재하는 YYYY-MM-DD 날짜로 수정해주세요.' }, { status: 400 });
       }
 
       // 고객 식별 또는 생성
@@ -373,13 +385,15 @@ export async function PATCH(
 
       // 결제 내역 (payments) 생성
       let payMethod: 'card' | 'cash' | 'transfer' | 'rental_billing' | 'other' =
-        'card';
+        'other';
       const rawMethod = finalValues.payment_method?.trim() || '';
       if (rawMethod.includes('현금')) payMethod = 'cash';
       else if (rawMethod.includes('이체') || rawMethod.includes('계좌'))
         payMethod = 'transfer';
       else if (isRental || rawMethod.includes('청구'))
         payMethod = 'rental_billing';
+      else if (rawMethod.includes('카드') || rawMethod.toLowerCase() === 'card')
+        payMethod = 'card';
 
       batchQueries.push(
         runtime.DB.prepare(
